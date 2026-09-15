@@ -11,10 +11,11 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
-use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::Path;
 use std::process::exit;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 // use petgraph::prelude::*;
 // use petgraph::visit::NodeIndexable;
 use rayon::ThreadPoolBuilder;
@@ -658,13 +659,48 @@ impl PartialOrd for Anchor32 {
     }
 }
 
+trait MatchPosition: Copy + Ord + Send + Sync {
+    fn from_positions(source: u64, target: u64) -> Self;
+    fn source(self) -> u64;
+    fn target(self) -> u64;
+}
+
+impl MatchPosition for u64 {
+    #[inline]
+    fn from_positions(source: u64, target: u64) -> Self {
+        debug_assert!(source <= u64::from(u32::MAX) && target <= u64::from(u32::MAX));
+        // Numeric order is exactly the original (source, target) tuple order.
+        (source << 32) | target
+    }
+
+    #[inline]
+    fn source(self) -> u64 { self >> 32 }
+
+    #[inline]
+    fn target(self) -> u64 { u64::from(self as u32) }
+}
+
+impl MatchPosition for (u64, u64) {
+    #[inline]
+    fn from_positions(source: u64, target: u64) -> Self { (source, target) }
+
+    #[inline]
+    fn source(self) -> u64 { self.0 }
+
+    #[inline]
+    fn target(self) -> u64 { self.1 }
+}
+
 trait AnchorRecord: Copy + Ord + Send + Sync {
+    type Position: MatchPosition;
     fn key(&self) -> u64;
     fn pos1(&self) -> u64;
     fn pos2(&self) -> u64;
 }
 
 impl AnchorRecord for Anchor {
+    type Position = (u64, u64);
+
     #[inline]
     fn key(&self) -> u64 {
         self.key
@@ -682,6 +718,8 @@ impl AnchorRecord for Anchor {
 }
 
 impl AnchorRecord for Anchor32 {
+    type Position = u64;
+
     #[inline]
     fn key(&self) -> u64 {
         self.key
@@ -800,6 +838,103 @@ fn candidate_anchor_ranges<A: AnchorRecord>(
             ranges
         })
         .collect()
+}
+
+// Bound the number of dense per-contig counter arrays while leaving several
+// chunks per worker for load balancing. Groups belong to their first record.
+const MINIMIZER_SCAN_CHUNK: usize = 1 << 16;
+
+struct MinimizerGroups {
+    ranges: Vec<Range<usize>>,
+    unique_counts: Vec<usize>,
+    considered_counts: Vec<usize>,
+}
+
+fn group_minimizers<M: MinimizerRecord>(
+    minimizers: &[M],
+    contig_count: usize,
+    max_occurrence: usize,
+) -> MinimizerGroups {
+    let chunk_size = minimizers
+        .len()
+        .div_ceil(rayon::current_num_threads().saturating_mul(8).max(1))
+        .max(MINIMIZER_SCAN_CHUNK);
+    let chunks: Vec<_> = (0..minimizers.len().div_ceil(chunk_size))
+        .into_par_iter()
+        .map(|chunk| {
+            let chunk_start = chunk * chunk_size;
+            let chunk_end = (chunk_start + chunk_size).min(minimizers.len());
+            let mut result = MinimizerGroups {
+                ranges: Vec::new(),
+                unique_counts: vec![0; contig_count],
+                considered_counts: vec![0; contig_count],
+            };
+            let mut start = chunk_start;
+            if start > 0 && minimizers[start - 1].minimizer() == minimizers[start].minimizer() {
+                let hash = minimizers[start].minimizer();
+                start += minimizers[start..chunk_end]
+                    .partition_point(|record| record.minimizer() == hash);
+            }
+            while start < chunk_end {
+                let hash = minimizers[start].minimizer();
+                let mut end = start + 1;
+                while end < chunk_end && minimizers[end].minimizer() == hash {
+                    end += 1;
+                }
+                if end == chunk_end {
+                    end += minimizers[end..]
+                        .partition_point(|record| record.minimizer() == hash);
+                }
+                let count = end - start;
+                if count == 1 {
+                    result.unique_counts[minimizers[start].rid() as usize] += 1;
+                } else if count <= max_occurrence {
+                    for record in &minimizers[start..end] {
+                        result.considered_counts[record.rid() as usize] += 1;
+                    }
+                    result.ranges.push(start..end);
+                }
+                start = end;
+            }
+            result
+        })
+        .collect();
+    let mut result = MinimizerGroups {
+        ranges: Vec::with_capacity(chunks.iter().map(|chunk| chunk.ranges.len()).sum()),
+        unique_counts: vec![0; contig_count],
+        considered_counts: vec![0; contig_count],
+    };
+    // Indexed parallel collection preserves chunk order, and thus the original
+    // group order. Move ranges once; combine only integer per-contig counters.
+    for chunk in chunks {
+        result.ranges.extend(chunk.ranges);
+        for (total, count) in result.unique_counts.iter_mut().zip(chunk.unique_counts) {
+            *total += count;
+        }
+        for (total, count) in result.considered_counts.iter_mut().zip(chunk.considered_counts) {
+            *total += count;
+        }
+    }
+    result
+}
+
+fn count_cross_contig_pairs<M: MinimizerRecord>(group: &[M], occurrences: &mut [usize]) -> usize {
+    // Incremental form of C(n, 2) - sum C(contig_occurrences, 2).
+    // Count each record's earlier partners from other contigs in O(n), without
+    // enumerating pairs or overflowing a larger intermediate n * (n - 1).
+    let mut count = 0usize;
+    for (previous, record) in group.iter().enumerate() {
+        let same_contig = &mut occurrences[record.rid() as usize];
+        count = count
+            .checked_add(previous - *same_contig)
+            .expect("anchor count exceeds addressable memory");
+        *same_contig += 1;
+    }
+    // Reset only the contigs touched by this group; duplicates are harmless.
+    for record in group {
+        occurrences[record.rid() as usize] = 0;
+    }
+    count
 }
 
 const MINIMIZERS_PER_BLOCK: usize = 1 << 20;
@@ -1001,10 +1136,10 @@ impl AnchorStorage {
         }
     }
 
-    fn radix_sort_by_key(&mut self) {
+    fn sort_by_key(&mut self) {
         match self {
-            Self::U32(anchor) => parallel_radix_sort_by_key(anchor),
-            Self::U64(anchor) => parallel_radix_sort_by_key(anchor),
+            Self::U32(anchor) => parallel_sort_anchor_keys(anchor),
+            Self::U64(anchor) => parallel_sort_anchor_keys(anchor),
         }
     }
 }
@@ -1012,7 +1147,6 @@ impl AnchorStorage {
 const RADIX_BITS: u32 = 11;
 const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
 const RADIX_MASK: u64 = (RADIX_BUCKETS as u64) - 1;
-const RADIX_PASSES: u32 = 64_u32.div_ceil(RADIX_BITS);
 const RADIX_MIN_LENGTH: usize = 1 << 16;
 
 fn radix_pass<A: Copy + Send + Sync>(
@@ -1100,26 +1234,22 @@ fn sort_minimizer_buckets<M: MinimizerRecord>(values: &mut Vec<M>) {
                 a
             },
         );
-    let mut scratch = Vec::<MaybeUninit<M>>::new();
+    let mut scratch = Vec::<M>::new();
     if scratch.try_reserve_exact(values.len()).is_err() {
         values.par_sort_unstable();
         return;
     }
-    // SAFETY: MaybeUninit may be uninitialized. radix_pass writes every slot.
-    unsafe {
-        scratch.set_len(values.len());
-    }
     radix_pass(
         values,
-        scratch.as_mut_ptr().cast::<M>(),
+        scratch.as_mut_ptr(),
         shift,
         MinimizerRecord::minimizer,
     );
-    // SAFETY: radix_pass has initialized all slots; M is Copy. The mutable
-    // view is exclusive and cannot outlive the scratch allocation.
-    let sorted =
-        unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<M>(), scratch.len()) };
-    let mut remaining = &mut sorted[..];
+    // SAFETY: radix_pass initialized exactly values.len() disjoint slots and
+    // joined all workers. Until it succeeds scratch has length zero, so a
+    // panic cannot expose partially initialized records. M is Copy.
+    unsafe { scratch.set_len(values.len()) };
+    let mut remaining = scratch.as_mut_slice();
     let mut buckets = Vec::with_capacity(RADIX_BUCKETS);
     for count in counts {
         let (bucket, rest) = std::mem::take(&mut remaining).split_at_mut(count);
@@ -1131,64 +1261,114 @@ fn sort_minimizer_buckets<M: MinimizerRecord>(values: &mut Vec<M>) {
     buckets
         .into_par_iter()
         .for_each(|bucket| bucket.par_sort_unstable());
-    values
-        .par_chunks_mut(65536)
-        .zip(sorted.par_chunks(65536))
-        .for_each(|(dst, src)| dst.copy_from_slice(src));
+    // Keep the sorted allocation instead of copying every record back to the
+    // old buffer. Equal-hash order remains whatever the bucket sort produced.
+    *values = scratch;
 }
 
-fn parallel_radix_sort_by_key<A: AnchorRecord>(values: &mut Vec<A>) {
-    if values.len() < RADIX_MIN_LENGTH {
-        values.par_sort_unstable_by_key(AnchorRecord::key);
+fn parallel_sort_anchor_keys<A: AnchorRecord>(values: &mut [A]) {
+    // Only equal-key contiguity is needed: calculate_simularity sorts each
+    // candidate's coordinates independently. In-place parallel sorting avoids
+    // a second full anchor array (tens of GiB on large polyploid assemblies).
+    values.par_sort_unstable_by_key(AnchorRecord::key);
+}
+
+
+// At most one bounded scratch allocation per actively sorting worker. Large
+// skewed buckets fall back to in-place sorting instead of copying all anchors.
+const ANCHOR_SORT_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+const ANCHOR_SOURCE_BUCKET_BITS: u32 = 10;
+const ANCHOR_SCATTER_BUFFER: usize = 64;
+
+#[inline]
+fn dense_anchor_key(key: u64, target_bits: u32) -> u64 {
+    // Remove the unused gap between source and target IDs. This preserves the
+    // lexicographic (source, target, strand) order for valid packed anchor keys.
+    ((key >> 33) << target_bits) | u64::from(key as u32)
+}
+
+fn sort_anchor_bucket<A: AnchorRecord>(
+    values: &mut [A],
+    target_bits: u32,
+    scratch_limit: usize,
+) {
+    if values.len() < RADIX_MIN_LENGTH
+        || values.len() > scratch_limit / std::mem::size_of::<A>()
+    {
+        parallel_sort_anchor_keys(values);
         return;
     }
-
-    // A digit that is identical in every key cannot change a stable radix
-    // ordering. XOR against one key finds varying bits, including differences
-    // in high contig IDs, without assuming a particular key distribution.
-    let first_key = values[0].key();
-    let varying_bits = values
-        .par_iter()
-        .map(|item| item.key() ^ first_key)
-        .reduce(|| 0, |left, right| left | right);
-    if varying_bits == 0 {
+    let first = dense_anchor_key(values[0].key(), target_bits);
+    let varying = values.iter().fold(0, |bits, record| {
+        bits | (dense_anchor_key(record.key(), target_bits) ^ first)
+    });
+    if varying == 0 {
         return;
     }
-
-    let mut scratch = Vec::<MaybeUninit<A>>::new();
-    if let Err(error) = scratch.try_reserve_exact(values.len()) {
-        log::warn!("Cannot allocate radix-sort scratch buffer ({error}); use comparison sort.");
-        values.par_sort_unstable_by_key(AnchorRecord::key);
+    let mut scratch = Vec::<A>::new();
+    if scratch.try_reserve_exact(values.len()).is_err() {
+        parallel_sort_anchor_keys(values);
         return;
     }
-    // Every executed pass writes every element before scratch is read.
-    unsafe { scratch.set_len(values.len()) };
-
-    let mut executed_passes = 0;
-    for pass in 0..RADIX_PASSES {
-        let shift = pass * RADIX_BITS;
-        if (varying_bits >> shift) & RADIX_MASK == 0 {
+    // Each pass assigns exactly one destination slot to each input record.
+    // Both destination allocations are distinct from their source and contain
+    // at least source.len() slots. No nested parallel work retains scratch.
+    let scatter = |source: &[A], destination: *mut A, shift: u32| {
+        let mut offsets = [0usize; RADIX_BUCKETS];
+        for record in source {
+            let bucket = ((dense_anchor_key(record.key(), target_bits) >> shift) & RADIX_MASK) as usize;
+            offsets[bucket] += 1;
+        }
+        let mut start = 0;
+        for count in &mut offsets {
+            let next = start + *count;
+            *count = start;
+            start = next;
+        }
+        for record in source {
+            let bucket = ((dense_anchor_key(record.key(), target_bits) >> shift) & RADIX_MASK) as usize;
+            let slot = offsets[bucket];
+            // SAFETY: prefix sums partition all destination slots, and each
+            // bucket cursor advances once per occurrence of that bucket.
+            unsafe { destination.add(slot).write(*record) };
+            offsets[bucket] += 1;
+        }
+    };
+    let mut passes = 0;
+    for shift in (0..64).step_by(RADIX_BITS as usize) {
+        if (varying >> shift) & RADIX_MASK == 0 {
             continue;
         }
-        if executed_passes % 2 == 0 {
-            radix_pass(values, scratch.as_mut_ptr().cast::<A>(), shift, AnchorRecord::key);
+        if passes % 2 == 0 {
+            scatter(values, scratch.as_mut_ptr(), shift);
+            // SAFETY: the completed pass initializes every slot; A is Copy.
+            unsafe { scratch.set_len(values.len()) };
         } else {
-            // SAFETY: the preceding executed pass initialized every scratch
-            // slot. Skipped digits neither read nor modify either buffer.
-            let source =
-                unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<A>(), scratch.len()) };
-            radix_pass(source, values.as_mut_ptr(), shift, AnchorRecord::key);
+            scatter(&scratch, values.as_mut_ptr(), shift);
         }
-        executed_passes += 1;
+        passes += 1;
     }
+    if passes % 2 != 0 {
+        values.copy_from_slice(&scratch);
+    }
+}
 
-    if executed_passes % 2 != 0 {
-        // SAFETY: the final executed pass initialized all scratch slots. A is
-        // Copy, and source and destination are distinct, equally sized arrays.
-        let source =
-            unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<A>(), scratch.len()) };
-        values.copy_from_slice(source);
-    }
+fn sort_bucketed_anchor_keys<A: AnchorRecord>(
+    values: &mut [A],
+    sizes: &[usize],
+    contig_count: usize,
+) {
+    let target_bits = usize::BITS - contig_count.saturating_sub(1).leading_zeros() + 1;
+    let mut remaining = values;
+    let buckets: Vec<_> = sizes.iter().map(|&size| {
+        let (bucket, rest) = std::mem::take(&mut remaining).split_at_mut(size);
+        remaining = rest;
+        bucket
+    }).collect();
+    assert!(remaining.is_empty(), "anchor bucket sizes do not cover the output");
+    buckets.into_par_iter().for_each(|bucket| {
+        sort_anchor_bucket(bucket, target_bits, ANCHOR_SORT_SCRATCH_BYTES);
+    });
 }
 
 
@@ -1470,6 +1650,92 @@ impl PartialOrd for MatchRecord {
     }
 }
 
+const MATCH_TIMING_PHASES: usize = 6;
+
+#[derive(Clone, Copy)]
+enum MatchPhase {
+    CoordinateCopy,
+    ForwardSort,
+    ForwardLis,
+    ReverseCoordinates,
+    ReverseSort,
+    ReverseLis,
+}
+
+#[derive(Default)]
+struct MatchTimingTotals {
+    elapsed_ns: [AtomicU64; MATCH_TIMING_PHASES],
+    calls: [AtomicU64; MATCH_TIMING_PHASES],
+}
+
+struct LocalMatchTiming<'a> {
+    totals: Option<&'a MatchTimingTotals>,
+    elapsed: [Duration; MATCH_TIMING_PHASES],
+    calls: [u64; MATCH_TIMING_PHASES],
+}
+
+impl<'a> LocalMatchTiming<'a> {
+    fn new(totals: Option<&'a MatchTimingTotals>) -> Self {
+        Self {
+            totals,
+            elapsed: [Duration::ZERO; MATCH_TIMING_PHASES],
+            calls: [0; MATCH_TIMING_PHASES],
+        }
+    }
+
+    fn start(&self) -> Option<Instant> {
+        self.totals.map(|_| Instant::now())
+    }
+
+    fn record(&mut self, phase: MatchPhase, start: Option<Instant>) {
+        if let Some(start) = start {
+            self.elapsed[phase as usize] += start.elapsed();
+            self.calls[phase as usize] += 1;
+        }
+    }
+}
+
+impl Drop for LocalMatchTiming<'_> {
+    fn drop(&mut self) {
+        if let Some(totals) = self.totals {
+            // Reduce once per Rayon workspace, not once per candidate. This
+            // also retains measurements for candidates rejected early.
+            for phase in 0..MATCH_TIMING_PHASES {
+                totals.elapsed_ns[phase].fetch_add(
+                    self.elapsed[phase].as_nanos() as u64,
+                    AtomicOrdering::Relaxed,
+                );
+                totals.calls[phase].fetch_add(self.calls[phase], AtomicOrdering::Relaxed);
+            }
+        }
+    }
+}
+
+impl MatchTimingTotals {
+    fn log(&self) {
+        for (phase, name) in [
+            "coordinate copy",
+            "forward coordinate sort",
+            "forward LIS",
+            "reverse coordinate transform",
+            "reverse coordinate sort",
+            "reverse LIS",
+        ]
+        .iter()
+        .enumerate()
+        {
+            // These are summed elapsed intervals, not CPU times or disjoint
+            // portions of end-to-end wall time. Concurrent intervals overlap
+            // and can include time when a worker was descheduled.
+            log::info!(
+                "Alleles timing: {name} accumulated-worker-wall={:.3}s, calls={}",
+                self.elapsed_ns[phase].load(AtomicOrdering::Relaxed) as f64 / 1e9,
+                self.calls[phase].load(AtomicOrdering::Relaxed),
+            );
+        }
+    }
+}
+
 pub struct AllelesFasta {
     pub file: String,
     pub contigs: Vec<String>,
@@ -1640,7 +1906,12 @@ impl AllelesFasta {
             log::info!("Use 24-byte minimizers with 64-bit coordinates.");
         }
         log::info!("Collected {} minimizers.", minimizers.len());
+        let sort_start = Instant::now();
         minimizers.par_sort_unstable();
+        log::info!(
+            "Alleles timing: minimizer sort wall={:.3}s",
+            sort_start.elapsed().as_secs_f64(),
+        );
         self.commit_sequence_metadata(metadata)?;
         Ok(minimizers)
     }
@@ -1657,6 +1928,7 @@ impl AllelesFasta {
         A: Copy + Send,
         F: Fn(u32, u64, u32, u64, u8) -> A + Send + Sync,
     {
+        let count_start = Instant::now();
         // Count per batch rather than per group: large assemblies can contain
         // tens of millions of groups. Keep scheduling/offset metadata bounded
         // to one entry per batch, while retaining parallelism on small inputs.
@@ -1666,30 +1938,34 @@ impl AllelesFasta {
             .clamp(1, 1024);
         let counts: Vec<usize> = ranges
             .par_chunks(batch_size)
-            .map(|batch| {
-                let mut count = 0usize;
-                for range in batch {
-                    let group = &minimizers[range.clone()];
-                    for (i, left) in group.iter().enumerate() {
-                        for right in &group[i + 1..] {
-                            if left.rid() != right.rid() {
-                                count = count
-                                    .checked_add(1)
-                                    .expect("anchor count exceeds addressable memory");
-                            }
-                        }
-                    }
-                }
-                count
-            })
+            .map_init(
+                || vec![0usize; lengths.len()],
+                |occurrences, batch| {
+                    batch.iter().fold(0usize, |count, range| {
+                        count
+                            .checked_add(count_cross_contig_pairs(
+                                &minimizers[range.clone()],
+                                occurrences,
+                            ))
+                            .expect("anchor count exceeds addressable memory")
+                    })
+                },
+            )
             .collect();
         let total = counts
             .iter()
             .try_fold(0usize, |sum, &count| sum.checked_add(count))
             .expect("anchor count exceeds addressable memory");
+        log::info!(
+            "Alleles timing: anchor counting wall={:.3}s",
+            count_start.elapsed().as_secs_f64(),
+        );
         if total == 0 {
+            log::info!("Alleles timing: anchor generation wall=0.000s (no anchors)");
             return Vec::new();
         }
+        // Include allocation, output partitioning and filling in generation.
+        let generation_start = Instant::now();
         let mut anchors = Vec::<A>::with_capacity(total);
         let mut remaining = anchors.spare_capacity_mut();
         let jobs: Vec<_> = ranges
@@ -1743,7 +2019,148 @@ impl AllelesFasta {
         // Rayon joins all jobs before this point. A is Copy, so a panic before
         // set_len neither exposes uninitialized values nor leaks destructors.
         unsafe { anchors.set_len(total) };
+        log::info!(
+            "Alleles timing: anchor generation wall={:.3}s",
+            generation_start.elapsed().as_secs_f64(),
+        );
         anchors
+    }
+
+    fn generate_bucketed_anchors<M, A, F>(
+        minimizers: &[M],
+        ranges: &[Range<usize>],
+        lengths: &[u64],
+        k: usize,
+        make_anchor: F,
+    ) -> (Vec<A>, Vec<usize>)
+    where
+        M: MinimizerRecord,
+        A: Copy + Send,
+        F: Fn(u32, u64, u32, u64, u8) -> A + Send + Sync,
+    {
+        if ranges.len() < 4096 {
+            let anchors = Self::generate_canonical_anchors(minimizers, ranges, lengths, k, make_anchor);
+            let sizes = vec![anchors.len()];
+            return (anchors, sizes);
+        }
+        let count_start = Instant::now();
+        let source_bits = usize::BITS - lengths.len().saturating_sub(1).leading_zeros();
+        let source_shift = source_bits.saturating_sub(ANCHOR_SOURCE_BUCKET_BITS);
+        let bucket_count = lengths.len().div_ceil(1usize << source_shift);
+        // At most 4096 rows of at most 1024 bucket counts (32 MiB), independent
+        // of the number of anchors. Keep enough records per scatter job to
+        // amortize flushing partial buffers and scheduling.
+        let batch_size = ranges.len().div_ceil(4096).max(1024);
+        let mut offsets: Vec<Vec<usize>> = ranges.par_chunks(batch_size).map_init(
+            Vec::<u32>::new,
+            |ids, batch| {
+                let mut counts = vec![0usize; bucket_count];
+                for range in batch {
+                    ids.clear();
+                    ids.extend(minimizers[range.clone()].iter().map(MinimizerRecord::rid));
+                    ids.sort_unstable();
+                    let mut start = 0;
+                    while start < ids.len() {
+                        let rid = ids[start];
+                        let mut end = start + 1;
+                        while end < ids.len() && ids[end] == rid {
+                            end += 1;
+                        }
+                        // All partners after this run have larger contig IDs.
+                        // Same-contig pairs are excluded, without enumeration.
+                        let pairs = (end - start).checked_mul(ids.len() - end)
+                            .expect("anchor count exceeds addressable memory");
+                        let count = &mut counts[rid as usize >> source_shift];
+                        *count = count.checked_add(pairs)
+                            .expect("anchor count exceeds addressable memory");
+                        start = end;
+                    }
+                }
+                counts
+            },
+        ).collect();
+        let mut sizes = vec![0usize; bucket_count];
+        let mut ends = vec![0usize; bucket_count];
+        let mut total = 0usize;
+        for bucket in 0..bucket_count {
+            let start = total;
+            for row in &mut offsets {
+                let count = row[bucket];
+                row[bucket] = total;
+                total = total.checked_add(count)
+                    .expect("anchor count exceeds addressable memory");
+            }
+            sizes[bucket] = total - start;
+            ends[bucket] = total;
+        }
+        log::info!("Alleles timing: anchor counting wall={:.3}s", count_start.elapsed().as_secs_f64());
+        if total == 0 {
+            log::info!("Alleles timing: anchor generation wall=0.000s (no anchors)");
+            return (Vec::new(), Vec::new());
+        }
+        let generation_start = Instant::now();
+        let mut anchors = Vec::<A>::with_capacity(total);
+        let output_address = anchors.as_mut_ptr() as usize;
+        (0..offsets.len()).into_par_iter().for_each_init(
+            || (0..bucket_count).map(|_| Vec::<A>::with_capacity(ANCHOR_SCATTER_BUFFER)).collect::<Vec<_>>(),
+            |buffers, batch| {
+                let mut cursors = offsets[batch].clone();
+                let output_ends = offsets.get(batch + 1).unwrap_or(&ends);
+                let mut flush = |bucket: usize, buffer: &mut Vec<A>| {
+                    let next = cursors[bucket].checked_add(buffer.len())
+                        .expect("anchor write offset exceeds addressable memory");
+                    assert!(next <= output_ends[bucket], "anchor bucket count changed during generation");
+                    // SAFETY: the count prefix sums give each (batch, bucket)
+                    // an exclusive subrange in anchors' spare capacity. The
+                    // bound check precedes writes; buffers are disjoint owned
+                    // allocations. Rayon joins before anchors becomes visible.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buffer.as_ptr(),
+                            (output_address as *mut A).add(cursors[bucket]),
+                            buffer.len(),
+                        );
+                    }
+                    cursors[bucket] = next;
+                    buffer.clear();
+                };
+                let start = batch * batch_size;
+                for range in &ranges[start..(start + batch_size).min(ranges.len())] {
+                    let group = &minimizers[range.clone()];
+                    for (i, left) in group.iter().enumerate() {
+                        for right in &group[i + 1..] {
+                            if left.rid() == right.rid() {
+                                continue;
+                            }
+                            let rev = left.rev() ^ right.rev();
+                            let (source, target) = if left.rid() < right.rid() { (left, right) } else { (right, left) };
+                            let target_pos = if rev == 1 {
+                                lengths[target.rid() as usize] - (target.pos() + 1 - k as u64) - 1
+                            } else {
+                                target.pos()
+                            };
+                            let bucket = source.rid() as usize >> source_shift;
+                            let buffer = &mut buffers[bucket];
+                            buffer.push(make_anchor(source.rid(), source.pos(), target.rid(), target_pos, rev));
+                            if buffer.len() == ANCHOR_SCATTER_BUFFER {
+                                flush(bucket, buffer);
+                            }
+                        }
+                    }
+                }
+                for (bucket, buffer) in buffers.iter_mut().enumerate() {
+                    flush(bucket, buffer);
+                }
+                drop(flush);
+                assert_eq!(&cursors, output_ends, "anchor bucket count changed during generation");
+            },
+        );
+        // SAFETY: every exclusive bucket segment has been filled exactly, and
+        // all workers have joined. A is Copy; on panic the vector stays empty.
+        unsafe { anchors.set_len(total) };
+        log::info!("Alleles timing: anchor generation wall={:.3}s", generation_start.elapsed().as_secs_f64());
+        log::info!("Partitioned anchors into {} source buckets (largest {} anchors).", sizes.len(), sizes.iter().max().unwrap_or(&0));
+        (anchors, sizes)
     }
 
     fn collect_anchors_for<M: MinimizerRecord>(
@@ -1752,28 +2169,16 @@ impl AllelesFasta {
         max_occurrence: usize,
         k: usize,
     ) -> anyResult<(AnchorStorage, Vec<usize>, Vec<usize>)> {
-        let mut ranges = Vec::new();
-        let mut unique_counts = vec![0; self.contigs.len()];
-        let mut considered_counts = vec![0; self.contigs.len()];
-        let mut start = 0;
-        while start < minimizers.len() {
-            let mut end = start + 1;
-            while end < minimizers.len()
-                && minimizers[end].minimizer() == minimizers[start].minimizer()
-            {
-                end += 1;
-            }
-            let count = end - start;
-            if count == 1 {
-                unique_counts[minimizers[start].rid() as usize] += 1;
-            } else if count <= max_occurrence {
-                for minimizer in &minimizers[start..end] {
-                    considered_counts[minimizer.rid() as usize] += 1;
-                }
-                ranges.push(start..end);
-            }
-            start = end;
-        }
+        let group_start = Instant::now();
+        let MinimizerGroups {
+            ranges,
+            unique_counts,
+            considered_counts,
+        } = group_minimizers(&minimizers, self.contigs.len(), max_occurrence);
+        log::info!(
+            "Alleles timing: minimizer grouping wall={:.3}s",
+            group_start.elapsed().as_secs_f64(),
+        );
 
         log::info!(
             "Collected {} non-repetitive minimizer groups.",
@@ -1784,28 +2189,35 @@ impl AllelesFasta {
             .iter()
             .map(|name| self.contig_lengths[name])
             .collect::<Vec<_>>();
-        let mut anchor = if use_32bit_anchor_coordinates(&lengths) {
+        let (mut anchor, bucket_sizes) = if use_32bit_anchor_coordinates(&lengths) {
             log::info!("Use 32-bit anchor coordinates.");
-            AnchorStorage::U32(Self::generate_canonical_anchors(
-                &minimizers,
-                &ranges,
-                &lengths,
-                k,
-                Anchor32::new,
-            ))
+            let (anchors, sizes) = Self::generate_bucketed_anchors(
+                &minimizers, &ranges, &lengths, k, Anchor32::new,
+            );
+            (AnchorStorage::U32(anchors), sizes)
         } else {
             log::info!("Use 64-bit anchor coordinates.");
-            AnchorStorage::U64(Self::generate_canonical_anchors(
-                &minimizers,
-                &ranges,
-                &lengths,
-                k,
-                Anchor::new,
-            ))
+            let (anchors, sizes) = Self::generate_bucketed_anchors(
+                &minimizers, &ranges, &lengths, k, Anchor::new,
+            );
+            (AnchorStorage::U64(anchors), sizes)
         };
+        let release_start = Instant::now();
         drop(minimizers);
+        log::info!(
+            "Alleles timing: minimizer release wall={:.3}s",
+            release_start.elapsed().as_secs_f64(),
+        );
 
-        anchor.radix_sort_by_key();
+        let sort_start = Instant::now();
+        match &mut anchor {
+            AnchorStorage::U32(values) => sort_bucketed_anchor_keys(values, &bucket_sizes, lengths.len()),
+            AnchorStorage::U64(values) => sort_bucketed_anchor_keys(values, &bucket_sizes, lengths.len()),
+        }
+        log::info!(
+            "Alleles timing: anchor sort wall={:.3}s",
+            sort_start.elapsed().as_secs_f64(),
+        );
         log::info!("Collected {} canonical anchors.", anchor.len());
         Ok((anchor, unique_counts, considered_counts))
     }
@@ -1842,12 +2254,13 @@ impl AllelesFasta {
     }
 
     // https://rosettacode.org/wiki/Longest_increasing_subsequence
-    fn lis_optimized(positions: &[(u64, u64)], tails: &mut Vec<u64>) -> usize {
+    fn lis_optimized<P: MatchPosition>(positions: &[P], tails: &mut Vec<u64>) -> usize {
         tails.clear();
         if tails.capacity() < positions.len() {
             tails.reserve(positions.len() - tails.capacity());
         }
-        for &(_, position) in positions {
+        for &point in positions {
+            let position = point.target();
             let mut lo = 0;
             let mut hi = tails.len();
             while lo < hi {
@@ -1875,7 +2288,17 @@ impl AllelesFasta {
         min_chain: usize,
         min_sim: f64,
     ) -> Vec<MatchRecord> {
+        let scan_start = Instant::now();
         let ranges = candidate_anchor_ranges(anchor, contig_minimizer_counts, k, min_chain, min_sim);
+        log::info!(
+            "Alleles timing: candidate scan wall={:.3}s, candidates={}",
+            scan_start.elapsed().as_secs_f64(),
+            ranges.iter().map(Vec::len).sum::<usize>(),
+        );
+        let matching_start = Instant::now();
+        let detailed_timing = std::env::var_os("CPHASING_ALLELES_TIMING")
+            .is_some_and(|value| value == "1");
+        let timing_totals = MatchTimingTotals::default();
 
         let lengths = self
             .contigs
@@ -1886,16 +2309,26 @@ impl AllelesFasta {
             .par_iter()
             .flat_map(|batch| batch.par_iter())
             .map_init(
-                || (Vec::<(u64, u64)>::new(), Vec::<u64>::new()),
-                |(positions, tails), range| {
+                || (
+                    Vec::<A::Position>::new(),
+                    Vec::<u64>::new(),
+                    LocalMatchTiming::new(detailed_timing.then_some(&timing_totals)),
+                ),
+                |(positions, tails, timing), range| {
+                    let phase_start = timing.start();
                     positions.clear();
                     positions.extend(
                         anchor[range.clone()]
                             .iter()
-                            .map(|item| (item.pos1(), item.pos2())),
+                            .map(|item| A::Position::from_positions(item.pos1(), item.pos2())),
                     );
+                    timing.record(MatchPhase::CoordinateCopy, phase_start);
+                    let phase_start = timing.start();
                     positions.sort_unstable();
+                    timing.record(MatchPhase::ForwardSort, phase_start);
+                    let phase_start = timing.start();
                     let forward_m = Self::lis_optimized(positions, tails);
+                    timing.record(MatchPhase::ForwardLis, phase_start);
                     let first = &anchor[range.start];
                     let rid1 = key_rid1(first.key());
                     let rid2 = key_rid2(first.key());
@@ -1921,23 +2354,28 @@ impl AllelesFasta {
                         return [None, None];
                     };
 
+                    let phase_start = timing.start();
                     if rev == 0 {
-                        for (source, target) in positions.iter_mut() {
-                            std::mem::swap(source, target);
+                        for point in positions.iter_mut() {
+                            *point = A::Position::from_positions(point.target(), point.source());
                         }
                     } else {
                         let length1 = lengths[rid1 as usize];
                         let length2 = lengths[rid2 as usize];
                         let span = k as u64;
-                        for (source, reverse_target) in positions.iter_mut() {
-                            let target = length2 - (*reverse_target + 1 - span) - 1;
-                            let reverse_source = length1 - (*source + 1 - span) - 1;
-                            *source = target;
-                            *reverse_target = reverse_source;
+                        for point in positions.iter_mut() {
+                            let target = length2 - (point.target() + 1 - span) - 1;
+                            let reverse_source = length1 - (point.source() + 1 - span) - 1;
+                            *point = A::Position::from_positions(target, reverse_source);
                         }
                     }
+                    timing.record(MatchPhase::ReverseCoordinates, phase_start);
+                    let phase_start = timing.start();
                     positions.sort_unstable();
+                    timing.record(MatchPhase::ReverseSort, phase_start);
+                    let phase_start = timing.start();
                     let reverse_m = Self::lis_optimized(positions, tails);
+                    timing.record(MatchPhase::ReverseLis, phase_start);
                     let reverse_similarity =
                         (2.0 * reverse_m as f64 / (n1 + n2) as f64).powf(1.0 / k as f64);
                     if reverse_m >= min_chain && reverse_similarity >= min_sim {
@@ -1961,6 +2399,13 @@ impl AllelesFasta {
             .flat_map_iter(|records| records.into_iter().flatten())
             .collect::<Vec<MatchRecord>>();
 
+        log::info!(
+            "Alleles timing: matching wall={:.3}s",
+            matching_start.elapsed().as_secs_f64(),
+        );
+        if detailed_timing {
+            timing_totals.log();
+        }
         log::info!("Collected {} matches.", res.len());
 
         res
@@ -2144,6 +2589,97 @@ mod compact_alleles_tests {
     use super::*;
 
     #[test]
+    fn linear_pair_count_matches_enumeration_and_reuses_counters() {
+        fn check<M: MinimizerRecord>(offset: u64) {
+            let mut occurrences = vec![0; 257];
+            for length in [0, 1, 2, 3, 17, 64, 257] {
+                for distinct in [1, 2, 7, 257] {
+                    let group: Vec<M> = (0..length)
+                        .map(|i| M::from_parts(7, (i * 31 % distinct) as u32,
+                            offset + i as u64 + 19, (i % 2) as u8, 19))
+                        .collect();
+                    let expected: usize = group.iter().enumerate()
+                        .map(|(i, left)| group[i + 1..].iter()
+                            .filter(|right| left.rid() != right.rid()).count())
+                        .sum();
+                    assert_eq!(count_cross_contig_pairs(&group, &mut occurrences), expected);
+                    assert!(occurrences.iter().all(|&count| count == 0));
+                }
+            }
+            let group: Vec<M> = (0..200_000)
+                .map(|i| M::from_parts(7, (i % 2) as u32,
+                    offset + i as u64 + 19, 0, 19))
+                .collect();
+            assert_eq!(count_cross_contig_pairs(&group, &mut occurrences), 10_000_000_000);
+            assert!(occurrences.iter().all(|&count| count == 0));
+        }
+        check::<MinimizerData32>(0);
+        check::<MinimizerData>(u64::from(u32::MAX) + 1);
+    }
+
+    #[test]
+    fn parallel_minimizer_groups_match_serial_boundaries_and_counts() {
+        fn check<M: MinimizerRecord>(offset: u64) {
+            let sizes = [1, MINIMIZER_SCAN_CHUNK - 2, 3, 1,
+                2 * MINIMIZER_SCAN_CHUNK + 5, 2, 3, 4, 1];
+            let mut records = Vec::<M>::new();
+            for (hash, length) in sizes.into_iter().enumerate() {
+                records.extend((0..length).map(|i| M::from_parts(
+                    hash as u64, ((i * 7 + hash) % 11) as u32,
+                    offset + i as u64 + 19, (i % 2) as u8, 19)));
+            }
+            for threads in [1, 4] {
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+                    .install(|| {
+                        for max_occurrence in [2, 3, 4, MINIMIZER_SCAN_CHUNK, usize::MAX] {
+                            // Independent serial reference retains the original
+                            // group scan and inclusive occurrence threshold.
+                            let mut ranges = Vec::new();
+                            let mut unique = vec![0; 11];
+                            let mut considered = vec![0; 11];
+                            let mut start = 0;
+                            while start < records.len() {
+                                let mut end = start + 1;
+                                while end < records.len() &&
+                                    records[end].minimizer() == records[start].minimizer() {
+                                    end += 1;
+                                }
+                                if end - start == 1 {
+                                    unique[records[start].rid() as usize] += 1;
+                                } else if end - start <= max_occurrence {
+                                    ranges.push(start..end);
+                                    for record in &records[start..end] {
+                                        considered[record.rid() as usize] += 1;
+                                    }
+                                }
+                                start = end;
+                            }
+                            let actual = group_minimizers(&records, 11, max_occurrence);
+                            assert_eq!(actual.ranges, ranges);
+                            assert_eq!(actual.unique_counts, unique);
+                            assert_eq!(actual.considered_counts, considered);
+                        }
+                        let empty = group_minimizers::<M>(&[], 0, 2);
+                        assert!(empty.ranges.is_empty());
+                        assert!(empty.unique_counts.is_empty());
+                        assert!(empty.considered_counts.is_empty());
+                        let whole = vec![M::from_parts(1, 0, offset + 19, 0, 19);
+                            2 * MINIMIZER_SCAN_CHUNK];
+                        let actual = group_minimizers(&whole, 1, whole.len());
+                        assert_eq!(actual.ranges, vec![0..whole.len()]);
+                        assert_eq!(actual.considered_counts, vec![whole.len()]);
+                        assert_eq!(actual.unique_counts, vec![0]);
+                        let rejected = group_minimizers(&whole, 1, whole.len() - 1);
+                        assert!(rejected.ranges.is_empty());
+                        assert_eq!(rejected.considered_counts, vec![0]);
+                    });
+            }
+        }
+        check::<MinimizerData32>(0);
+        check::<MinimizerData>(u64::from(u32::MAX) + 1);
+    }
+
+    #[test]
     fn parallel_candidate_ranges_preserve_cross_chunk_groups_and_thresholds() {
         let sizes = [1, ANCHOR_SCAN_CHUNK - 2, 3, 2 * ANCHOR_SCAN_CHUNK + 7, 17];
         let mut anchors = Vec::new();
@@ -2285,31 +2821,26 @@ mod compact_alleles_tests {
         }
     }
 
-    fn check_radix_reference<A: AnchorRecord>(mut values: Vec<A>) {
+    fn check_anchor_sort_reference<A: AnchorRecord>(mut values: Vec<A>) {
         let mut expected = values.clone();
         expected.sort_by_key(AnchorRecord::key);
-        parallel_radix_sort_by_key(&mut values);
+        parallel_sort_anchor_keys(&mut values);
         let snapshot = |items: &[A]| {
             items
                 .iter()
                 .map(|a| (a.key(), a.pos1(), a.pos2()))
                 .collect::<Vec<_>>()
         };
-        if values.len() >= RADIX_MIN_LENGTH {
-            // Radix passes are stable, including when all keys are equal.
-            assert_eq!(snapshot(&values), snapshot(&expected));
-        } else {
-            assert!(values.windows(2).all(|pair| pair[0].key() <= pair[1].key()));
-            let mut actual = snapshot(&values);
-            let mut expected = snapshot(&expected);
-            actual.sort_unstable();
-            expected.sort_unstable();
-            assert_eq!(actual, expected);
-        }
+        assert!(values.windows(2).all(|pair| pair[0].key() <= pair[1].key()));
+        let mut actual = snapshot(&values);
+        let mut expected = snapshot(&expected);
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn radix_skipped_digits_preserve_order_and_payloads() {
+    fn anchor_sort_preserves_keys_and_payloads() {
         // Zero through six active digits, nonadjacent digits, the top bit,
         // nonzero constant digits, and duplicate keys with distinct positions.
         let masks = [
@@ -2339,7 +2870,7 @@ mod compact_alleles_tests {
                                 (state & mask) | !mask
                             })
                             .collect::<Vec<_>>();
-                        check_radix_reference(
+                        check_anchor_sort_reference(
                             keys.iter()
                                 .enumerate()
                                 .map(|(i, &key)| Anchor32 {
@@ -2349,7 +2880,7 @@ mod compact_alleles_tests {
                                 })
                                 .collect(),
                         );
-                        check_radix_reference(
+                        check_anchor_sort_reference(
                             keys.iter()
                                 .enumerate()
                                 .map(|(i, &key)| Anchor {
@@ -2365,7 +2896,7 @@ mod compact_alleles_tests {
     }
 
     #[test]
-    fn radix_threshold_boundaries_preserve_all_records() {
+    fn anchor_sort_boundaries_preserve_all_records() {
         for length in [
             0,
             1,
@@ -2373,7 +2904,7 @@ mod compact_alleles_tests {
             RADIX_MIN_LENGTH,
             RADIX_MIN_LENGTH + 1,
         ] {
-            check_radix_reference(
+            check_anchor_sort_reference(
                 (0..length)
                     .map(|i| Anchor32 {
                         key: ((length - i) % 97) as u64,
@@ -2383,6 +2914,165 @@ mod compact_alleles_tests {
                     .collect(),
             );
         }
+    }
+
+    #[test]
+    fn packed_match_positions_preserve_tuple_sort_and_lis() {
+        fn reference_lis(positions: &[(u64, u64)]) -> usize {
+            let mut lengths = vec![1; positions.len()];
+            for i in 0..positions.len() {
+                for j in 0..i {
+                    if positions[j].1 < positions[i].1 {
+                        lengths[i] = lengths[i].max(lengths[j] + 1);
+                    }
+                }
+            }
+            lengths.into_iter().max().unwrap_or(0)
+        }
+        let max = u64::from(u32::MAX);
+        let mut tuples = vec![(0, 0), (max, max), (0, max), (max, 0),
+            (7, 3), (7, 2), (7, 3), (2, 7), (3, 7)];
+        let mut state = 20260914u64;
+        for _ in 0..257 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            tuples.push((state >> 32, state & max));
+        }
+        let mut packed: Vec<_> = tuples.iter().map(|&(x, y)| u64::from_positions(x, y)).collect();
+        tuples.sort_unstable();
+        packed.sort_unstable();
+        assert_eq!(packed.iter().map(|&p| (p.source(), p.target())).collect::<Vec<_>>(), tuples);
+        let mut tails = Vec::new();
+        assert_eq!(AllelesFasta::lis_optimized(&packed, &mut tails), reference_lis(&tuples));
+        assert_eq!(AllelesFasta::lis_optimized(&tuples, &mut tails), reference_lis(&tuples));
+        assert_eq!(AllelesFasta::lis_optimized::<u64>(&[], &mut tails), 0);
+        // Compare forward and reverse-coordinate transformations, including
+        // equal source coordinates, repeated points and boundary coordinates.
+        let input = [(0, 0), (max - 1, max - 1), (0, max - 1), (max - 1, 0),
+            (19, 23), (19, 23), (19, 24), (23, 19)];
+        for rev in [false, true] {
+            let mut expected: Vec<_> = input.iter().map(|&(x, y)| {
+                if rev { (max - y - 1, max - x - 1) } else { (y, x) }
+            }).collect();
+            let mut packed: Vec<_> = input.iter().map(|&(x, y)| {
+                let p = u64::from_positions(x, y);
+                if rev {
+                    u64::from_positions(max - p.target() - 1, max - p.source() - 1)
+                } else {
+                    u64::from_positions(p.target(), p.source())
+                }
+            }).collect();
+            expected.sort_unstable();
+            packed.sort_unstable();
+            assert_eq!(packed.iter().map(|&p| (p.source(), p.target())).collect::<Vec<_>>(), expected);
+            assert_eq!(AllelesFasta::lis_optimized(&packed, &mut tails), reference_lis(&expected));
+        }
+        let mut wide = vec![<(u64, u64)>::from_positions(max + 7, max + 3),
+            <(u64, u64)>::from_positions(7, u64::MAX),
+            <(u64, u64)>::from_positions(u64::MAX, u64::MAX)];
+        wide.sort_unstable();
+        assert_eq!(wide[0], (7, u64::MAX));
+        assert_eq!(wide[1], (max + 7, max + 3));
+        assert_eq!(AllelesFasta::lis_optimized(&wide, &mut tails), reference_lis(&wide));
+    }
+
+    #[test]
+    fn bounded_anchor_radix_sort_preserves_keys_and_payloads() {
+        fn check<A: AnchorRecord>(mut values: Vec<A>, target_bits: u32, limit: usize) {
+            let payload = |v: &A| (v.key(), v.pos1(), v.pos2());
+            let mut expected: Vec<_> = values.iter().map(payload).collect();
+            expected.sort_unstable();
+            sort_anchor_bucket(&mut values, target_bits, limit);
+            assert!(values.windows(2).all(|w| w[0].key() <= w[1].key()));
+            let mut actual: Vec<_> = values.iter().map(payload).collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+        for target_bits in [1, 5, 15, 32] {
+            let mask = (1u64 << (target_bits - 1)) - 1;
+            for length in [0, 1, RADIX_MIN_LENGTH + 37, 4 * RADIX_MIN_LENGTH + 37] {
+                for mode in 0..3 {
+                    let mut state = 20260914u64;
+                    let keys: Vec<_> = (0..length).map(|i| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let (source, target, rev) = match mode {
+                            0 => (mask, mask, 1),
+                            1 => (state & mask, (state >> 32) & mask, (i % 2) as u8),
+                            _ => (mask, (i % 7) as u64 & mask, 0),
+                        };
+                        anchor_key(source as u32, target as u32, rev)
+                    }).collect();
+                    for limit in [0, ANCHOR_SORT_SCRATCH_BYTES] {
+                        check(keys.iter().enumerate().map(|(i, &key)| Anchor32 {
+                            key, pos1: i as u32, pos2: (length - i) as u32,
+                        }).collect(), target_bits, limit);
+                        check(keys.iter().enumerate().map(|(i, &key)| Anchor {
+                            key, pos1: u64::from(u32::MAX) + i as u64,
+                            pos2: u64::MAX - i as u64,
+                        }).collect(), target_bits, limit);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bucketed_anchor_generation_matches_unbucketed_pairs() {
+        fn check<M, A, F>(offset: u64, make_anchor: F)
+        where
+            M: MinimizerRecord,
+            A: AnchorRecord,
+            F: Fn(u32, u64, u32, u64, u8) -> A + Send + Sync + Copy,
+        {
+            let lengths = vec![offset + 10000; 2049];
+            let mut records = Vec::<M>::new();
+            let mut ranges = Vec::new();
+            for hash in 0..5000u64 {
+                let start = records.len();
+                for (i, rid) in [0, 0, 3, 17, 1024, 2048].into_iter().enumerate() {
+                    let rid = if hash % 13 == 0 { 17 } else { rid };
+                    records.push(M::from_parts(hash, rid, offset + 30 + i as u64,
+                        (i % 2) as u8, 19));
+                }
+                ranges.push(start..records.len());
+            }
+            let payload = |v: &A| (v.key(), v.pos1(), v.pos2());
+            let expected = AllelesFasta::generate_canonical_anchors(
+                &records, &ranges, &lengths, 19, make_anchor,
+            );
+            let mut expected: Vec<_> = expected.iter().map(payload).collect();
+            expected.sort_unstable();
+            for threads in [1, 4] {
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                    let (mut anchors, sizes) = AllelesFasta::generate_bucketed_anchors(
+                        &records, &ranges, &lengths, 19, make_anchor,
+                    );
+                    assert_eq!(sizes.iter().sum::<usize>(), anchors.len());
+                    assert!(sizes.iter().any(|&size| size == 0));
+                    sort_bucketed_anchor_keys(&mut anchors, &sizes, lengths.len());
+                    assert!(anchors.windows(2).all(|w| w[0].key() <= w[1].key()));
+                    let mut actual: Vec<_> = anchors.iter().map(payload).collect();
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected);
+                    let self_only = vec![0..2; 4096];
+                    let (empty, sizes) = AllelesFasta::generate_bucketed_anchors(
+                        &records, &self_only, &lengths, 19, make_anchor,
+                    );
+                    assert!(empty.is_empty());
+                    assert!(sizes.is_empty());
+                    let (empty, sizes) = AllelesFasta::generate_bucketed_anchors::<M, A, F>(
+                        &[], &[], &lengths, 19, make_anchor,
+                    );
+                    assert!(empty.is_empty());
+                    assert_eq!(sizes, vec![0]);
+                });
+            }
+        }
+        check::<MinimizerData32, Anchor32, _>(0, Anchor32::new);
+        check::<MinimizerData, Anchor, _>(u64::from(u32::MAX) + 1, Anchor::new);
     }
 
     #[test]
