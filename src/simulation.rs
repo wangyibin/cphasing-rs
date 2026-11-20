@@ -347,6 +347,9 @@ pub fn simulate_porec(fasta: &String, vcf: &String, bed: &String, output: &Strin
         .build_from_path(vcf)
         .unwrap();
     let vcf_header = vcf_reader.read_header().unwrap();
+    let mut write_read = |read_idx: &str, read: &[String]| {
+        writeln!(writer, ">{}_{}\n{}", read_idx, vcf_prefix, read.join("")).unwrap();
+    };
     let mut prev_read_idx = String::new();
     let mut read = Vec::new();
     for record in bed_reader.records() {
@@ -356,6 +359,13 @@ pub fn simulate_porec(fasta: &String, vcf: &String, bed: &String, output: &Strin
         let end = record.get(2).unwrap().parse::<usize>().unwrap();
         let seq = seqs.get(chrom).unwrap().get(start..end).unwrap();
         let read_idx = record.get(3).unwrap();
+        if prev_read_idx != read_idx {
+            if !prev_read_idx.is_empty() {
+                write_read(&prev_read_idx, &read);
+                read.clear();
+            }
+            prev_read_idx = read_idx.to_owned();
+        }
         let region = format!("{}:{}-{}", chrom, start + 1, end);
         let region = region.parse().unwrap();
 
@@ -438,17 +448,9 @@ pub fn simulate_porec(fasta: &String, vcf: &String, bed: &String, output: &Strin
             let new_seq = new_seq_vec.iter().collect::<String>();
             read.push(new_seq);
         }
-        if prev_read_idx != read_idx.to_string() && prev_read_idx != "" {
-            writer
-                .write_all(
-                    format!(">{}_{}\n{}\n", prev_read_idx, vcf_prefix, read.join("")).as_bytes(),
-                )
-                .unwrap();
-
-            read.clear();
-        }
-
-        prev_read_idx = read_idx.to_string();
+    }
+    if !prev_read_idx.is_empty() {
+        write_read(&prev_read_idx, &read);
     }
 }
 
