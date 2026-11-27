@@ -21,6 +21,8 @@ pub mod order;
 pub mod orientation;
 pub mod paf;
 pub mod pairs;
+pub mod chromcool;
+pub mod pairs2cool;
 pub mod porec;
 pub mod pqs;
 pub mod prune;

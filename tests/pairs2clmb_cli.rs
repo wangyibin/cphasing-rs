@@ -157,6 +157,70 @@ fn pairs2clm_reads_u64_pqs_coordinates_without_narrowing() {
 }
 
 #[test]
+fn pairs2clm_reads_multi_row_group_shards_with_optional_mapq() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("legacy.pqs");
+    fs::create_dir_all(input.join("q0")).unwrap();
+    fs::create_dir(input.join("q1")).unwrap();
+    fs::write(input.join("_contigsizes"), "A\t1000\nB\t1000\n").unwrap();
+    let categorical = |name: &str, names: &[&str]| {
+        Series::new(name.into(), names)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+    };
+    for (shard, offset) in [0u64, 100].into_iter().enumerate() {
+        let mut frame = DataFrame::new(vec![
+            categorical("chrom1", &["A", "B", "A", "B"]).into(),
+            categorical("chrom2", &["B", "A", "B", "A"]).into(),
+            Series::new("pos1".into(), [1u32, 2, 3, 4]).into(),
+            Series::new("pos2".into(), [10, 20, 30, 40].map(|p| p + offset)).into(),
+        ])
+        .unwrap();
+        if shard == 1 {
+            frame
+                .with_column(Series::new("mapq".into(), [0u8; 4]))
+                .unwrap();
+        }
+        ParquetWriter::new(File::create(input.join(format!("q0/{shard}.parquet"))).unwrap())
+            .with_row_group_size(Some(2))
+            .finish(&mut frame)
+            .unwrap();
+    }
+
+    let run = |threads: &str| {
+        let output = directory.path().join(format!("out-{threads}.clm"));
+        let result = Command::new(env!("CARGO_BIN_EXE_cphasing-rs"))
+            .arg("pairs2clm")
+            .arg(&input)
+            .args([
+                "--max-q0-ratio", "1", "--disable-filter", "--no-output-split", "-t", threads, "-o",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read_to_string(output).unwrap()
+    };
+    let clm = run("8");
+    assert_eq!(clm, run("1"));
+    // With zero positive MAPQs, only the four rows from the legacy shard pass.
+    let line = clm
+        .lines()
+        .find_map(|line| line.strip_prefix("A- B+\t4\t"))
+        .unwrap();
+    let mut distances: Vec<u64> = line
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    distances.sort_unstable();
+    assert_eq!(distances, [11, 22, 33, 44]);
+}
+
+#[test]
 fn pairs2clm_writes_clmb_from_pqs_shards() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.pairs");
@@ -341,6 +405,116 @@ r7\tA\t370\tB\t410\t+\t-\t60\n",
     let depth_text = fs::read_to_string(directory.path().join("aux.depth")).unwrap();
     assert!(depth_text.lines().any(|line| line.starts_with("A_d2\t")));
     assert!(depth_text.lines().any(|line| line.starts_with("B_d2\t")));
+}
+
+#[test]
+fn pqs_cis_contacts_contribute_to_depth_split_counts_and_clm_filter() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let input = root.join("mixed.pairs");
+    let pqs = root.join("mixed.pairs.pqs");
+    let output = root.join("mixed.clmb");
+    let mut pairs = String::from(
+        "## pairs format 1.0\n#shape: upper triangle\n\
+         #chromsize: A 101\n#chromsize: B 101\n#chromsize: C 101\n#chromsize: T 1\n\
+         #columns: readID chrom1 pos1 chrom2 pos2 strand1 strand2 mapq\n",
+    );
+    for i in 0..12 {
+        pairs.push_str(&format!("hot{i}\tA\t2\tA\t3\t+\t-\t60\n"));
+    }
+    pairs.push_str(
+        "end1\tA\t91\tA\t100\t+\t-\t60\nab1\tA\t2\tB\t12\t+\t-\t60\n\
+         bc1\tB\t35\tC\t45\t+\t-\t60\nend2\tA\t91\tA\t100\t+\t-\t60\n\
+         reverse\tA\t100\tA\t91\t+\t-\t60\nab2\tA\t2\tB\t12\t+\t-\t60\n\
+         bc2\tB\t36\tC\t47\t+\t-\t60\nlow\tA\t2\tA\t3\t+\t-\t1\n\
+         tiny\tT\t1\tT\t1\t+\t-\t60\n",
+    );
+    fs::write(&input, pairs).unwrap();
+    let binary = env!("CARGO_BIN_EXE_cphasing-rs");
+    let convert = Command::new(binary)
+        .arg("pairs2pqs")
+        .arg(input)
+        .args(["-c", "2", "-o"])
+        .arg(&pqs)
+        .output()
+        .unwrap();
+    assert!(
+        convert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&convert.stderr)
+    );
+    fs::write(pqs.join("cn.info"), "A\t2\n").unwrap();
+    let result = Command::new(binary)
+        .arg("pairs2clm")
+        .arg(pqs)
+        .args([
+            "--use-cn", "-t", "4", "-d", "-b", "10", "-q", "10", "-c", "2", "-o",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let depth = fs::read_to_string(root.join("mixed.depth")).unwrap();
+    let mut observed: Vec<_> = depth
+        .lines()
+        .filter(|line| !line.ends_with("\t0"))
+        .collect();
+    observed.sort_unstable();
+    let mut expected = [
+        "A\t0\t10\t13",
+        "A_d2\t0\t10\t13",
+        "A\t90\t100\t2",
+        "A_d2\t90\t100\t1",
+        "A\t100\t101\t2",
+        "A_d2\t100\t101\t1",
+        "B\t10\t20\t2",
+        "B\t30\t40\t2",
+        "C\t40\t50\t2",
+        "T\t0\t1\t2",
+    ];
+    expected.sort_unstable();
+    assert_eq!(observed, expected);
+
+    let mut split = String::new();
+    flate2::read::MultiGzDecoder::new(File::open(root.join("mixed.split.contacts.gz")).unwrap())
+        .read_to_string(&mut split)
+        .unwrap();
+    let mut observed: Vec<_> = split.lines().collect();
+    observed.sort_unstable();
+    let mut expected = [
+        "A_0\tA_0\t6",
+        "A_d2_0\tA_d2_0\t6",
+        "A_1\tA_2\t1",
+        "A_d2_1\tA_d2_2\t1",
+        "A_0\tB_0\t1",
+        "A_d2_0\tB_0\t1",
+        "B_0\tC_0\t2",
+    ];
+    expected.sort_unstable();
+    assert_eq!(observed, expected);
+
+    // A's hot bin removes A-B from CLM, while its raw split counts remain above.
+    let mut reader = ClmbReader::open(output).unwrap();
+    let mut distances = [vec![], vec![], vec![], vec![]];
+    while let Some(block) = reader.next_block().unwrap() {
+        for record in block {
+            assert_eq!(reader.header.contigs[record.contig1() as usize], "B");
+            assert_eq!(reader.header.contigs[record.contig2() as usize], "C");
+            let orientation = usize::from(2 * record.orientation1() + record.orientation2());
+            assert!(distances[orientation].is_empty());
+            distances[orientation] = record.distances;
+            distances[orientation].sort_unstable();
+        }
+    }
+    assert_eq!(
+        distances,
+        [vec![111, 112], vec![119, 122], vec![80, 83], vec![90, 91]]
+    );
 }
 
 #[test]

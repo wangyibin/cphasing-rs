@@ -41,8 +41,8 @@ struct Contact {
 const CN_INFO_FILE: &str = "cn.info";
 const CN_DISTRIBUTION_SEED: u64 = 42;
 
-fn load_cn_info(pqs_path: &str) -> anyResult<HashMap<String, usize>> {
-    let path = Path::new(pqs_path).join(CN_INFO_FILE);
+pub(crate) fn load_cn_info(pqs_path: impl AsRef<Path>) -> anyResult<HashMap<String, usize>> {
+    let path = pqs_path.as_ref().join(CN_INFO_FILE);
     if !path.is_file() {
         log::info!(
             "No optional copy-number file `{}` was found; all contigs use CN=1.",
@@ -51,7 +51,7 @@ fn load_cn_info(pqs_path: &str) -> anyResult<HashMap<String, usize>> {
         return Ok(HashMap::new());
     }
 
-    let reader = common_reader(path.to_string_lossy().as_ref());
+    let reader = BufReader::new(File::open(&path).with_context(|| format!("open {}", path.display()))?);
     let mut copy_numbers = HashMap::new();
     for (line_index, line) in reader.lines().enumerate() {
         let line = line.with_context(|| format!("failed to read `{}`", path.display()))?;
@@ -119,8 +119,7 @@ pub(crate) fn write_remapped_cn_info(
     contig_mapping: &BTreeMap<String, HashSet<String>>,
     output_pqs: &Path,
 ) -> anyResult<()> {
-    let source_path = source_pqs.to_string_lossy();
-    let copy_numbers = load_cn_info(source_path.as_ref())?;
+    let copy_numbers = load_cn_info(source_pqs)?;
     let mut remapped = BTreeMap::<String, usize>::new();
     for (source, copy_number) in copy_numbers {
         let Some(contigs) = contig_mapping.get(&source) else {
@@ -214,8 +213,7 @@ pub fn write_materialized_cn_map(
     materialized: &BTreeMap<String, HashSet<String>>,
     output_pqs: &Path,
 ) -> anyResult<()> {
-    let source_path = source_pqs.to_string_lossy();
-    let mut copy_numbers = load_cn_info(source_path.as_ref())?;
+    let mut copy_numbers = load_cn_info(source_pqs)?;
 
     for (source, duplicates) in materialized {
         copy_numbers.insert(source.clone(), 1);
@@ -246,8 +244,7 @@ pub fn write_broken_cn_info(
     fragments: &BTreeMap<String, HashSet<String>>,
     output_pqs: &Path,
 ) -> anyResult<()> {
-    let source_path = source_pqs.to_string_lossy();
-    let mut copy_numbers = load_cn_info(source_path.as_ref())?;
+    let mut copy_numbers = load_cn_info(source_pqs)?;
     for (source, names) in fragments {
         if let Some(copy_number) = copy_numbers.remove(source) {
             for name in names {
@@ -322,7 +319,7 @@ pub fn update_cn_info(pqs_path: &str, collapsed_list: &str) -> anyResult<()> {
     Ok(())
 }
 
-fn copy_name(source: &str, copy_index: usize) -> String {
+pub(crate) fn copy_name(source: &str, copy_index: usize) -> String {
     if copy_index == 1 {
         source.to_string()
     } else {
@@ -352,6 +349,22 @@ fn expanded_copy_pairs(
     scope.hash(&mut hasher);
     pairs.shuffle(&mut rand::rngs::SmallRng::seed_from_u64(hasher.finish()));
     pairs
+}
+
+// One Rayon worker decodes one file. MAPQ is optional in older PQS shards.
+fn read_clm_shard(path: &Path, required_columns: &[&str]) -> PolarsResult<DataFrame> {
+    let mut reader = ParquetReader::new(File::open(path)?).read_parallel(ParallelStrategy::None);
+    let mut columns: Vec<String> = required_columns
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
+    if reader.schema()?.contains("mapq") {
+        columns.push("mapq".to_owned());
+    }
+    if columns.is_empty() {
+        return Ok(DataFrame::empty());
+    }
+    reader.with_columns(Some(columns)).finish()
 }
 
 fn shuffled_distances(mut distances: Vec<u64>, c1: u32, c2: u32, orientation: u8) -> Vec<u64> {
@@ -1705,9 +1718,6 @@ impl PQS {
         use std::sync::atomic::{AtomicU32, Ordering};
         use twox_hash::XxHash64;
 
-        unsafe {
-            std::env::set_var("POLARS_MAX_THREADS", format!("{}", "1"));
-        }
         let binsize = binsize as u64;
         let min_mapq = min_quality as u32;
 
@@ -1733,48 +1743,25 @@ impl PQS {
                 );
             } else {
                 log::info!("Scanning q0 files to calculate sampling ratio...");
-                let counts: Vec<(u64, u64)> = files
+                (q1_count, q0_only_count) = files
                     .par_iter()
-                    .map(|file| {
-                        let mut lf = match LazyFrame::scan_parquet(file, ScanArgsParquet::default())
-                        {
-                            Ok(lf) => lf,
-                            Err(_) => return (0, 0),
+                    .map(|file| -> anyResult<(u64, u64)> {
+                        let df = read_clm_shard(file, &[])
+                            .with_context(|| format!("failed to read MAPQ from {}", file.display()))?;
+                        let Ok(mapq) = df.column("mapq") else {
+                            return Ok((0, 0));
                         };
-                        let has_mq = lf
-                            .collect_schema()
-                            .map(|s| s.contains("mapq"))
-                            .unwrap_or(false);
-                        if !has_mq {
-                            return (0, 0);
-                        }
-
-                        let df = lf
-                            .select([col("mapq")])
-                            .collect()
-                            .unwrap_or_else(|_| DataFrame::empty());
-                        let mq = df.column("mapq").ok().and_then(|s| s.u8().ok());
-                        if mq.is_none() {
-                            return (0, 0);
-                        }
-                        let mq = mq.unwrap();
-
-                        let mut c1: u64 = 0;
-                        let mut c0: u64 = 0;
-                        for v in mq.into_no_null_iter() {
-                            if v >= 1 {
-                                c1 += 1;
+                        let mut counts = (0, 0);
+                        for value in mapq.u8()?.into_no_null_iter() {
+                            if value >= 1 {
+                                counts.0 += 1;
                             } else {
-                                c0 += 1;
+                                counts.1 += 1;
                             }
                         }
-                        (c1, c0)
+                        Ok(counts)
                     })
-                    .collect();
-                for (q1, q0) in counts {
-                    q1_count += q1;
-                    q0_only_count += q0;
-                }
+                    .try_reduce(|| (0, 0), |(a1, a0), (b1, b0)| Ok((a1 + b1, a0 + b0)))?;
             }
         }
 
@@ -1853,10 +1840,7 @@ impl PQS {
             .enumerate()
             .map(|(i, k)| (i as u32, k.clone()))
             .collect();
-        let idx_sizes: HashMap<u32, u64, BuildHasherDefault<XxHash64>> = contigsizes
-            .iter()
-            .map(|(k, v)| (contig_idx.get(k).unwrap().clone(), v.clone()))
-            .collect();
+        let contig_lengths: Vec<u64> = sorted_names.iter().map(|name| contigsizes[name]).collect();
         let idx_contig_sizes: HashMap<u32, (String, u64), BuildHasherDefault<XxHash64>> =
             contigsizes
                 .iter()
@@ -1879,55 +1863,41 @@ impl PQS {
             .collect::<Vec<_>>();
         raw_source_indices.sort_unstable();
 
-        type FastHasher = std::hash::BuildHasherDefault<XxHash64>;
+        let compute_depth = output_depth || (!disable_filter && max_depth_ratio > 0.0);
+        let depth: Vec<Vec<AtomicU32>> = if compute_depth {
+            contig_lengths
+                .iter()
+                .map(|size| {
+                    let bins = size / binsize + 1;
+                    (0..bins).map(|_| AtomicU32::new(0)).collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cis_split_counts = Mutex::new(HashMap::new());
         let num_shards = 128;
         let shards: Arc<Vec<Mutex<Vec<Contact>>>> = Arc::new(
             (0..num_shards)
-                .map(|_| Mutex::new(Vec::with_capacity(65536)))
+                .map(|_| Mutex::new(Vec::new()))
                 .collect(),
         );
         let contig_idx = Arc::new(contig_idx);
 
-        files.par_iter().for_each(|file| {
-            let mut lf = match LazyFrame::scan_parquet(file, ScanArgsParquet::default()) {
-                Ok(lf) => lf,
-                Err(_) => return,
-            };
-
-            let has_mapq = lf
-                .collect_schema()
-                .map(|s| s.contains("mapq"))
-                .unwrap_or(false);
-            let select_cols = if has_mapq {
-                vec![
-                    col("chrom1"),
-                    col("chrom2"),
-                    col("pos1"),
-                    col("pos2"),
-                    col("mapq"),
-                ]
-            } else {
-                vec![col("chrom1"), col("chrom2"), col("pos1"), col("pos2")]
-            };
-
-            let df = lf
-                .select(select_cols)
-                .collect()
-                .expect("Polars collect failed");
+        let single_reader = files.len() == 1 || rayon::current_num_threads() == 1;
+        files.par_iter().try_for_each(|file| -> anyResult<()> {
+            let mut df = read_clm_shard(file, &["chrom1", "chrom2", "pos1", "pos2"])
+                .with_context(|| format!("failed to read PQS shard {}", file.display()))?;
             if df.height() == 0 {
-                return;
+                return Ok(());
             }
-
-            let c1_col = df.column("chrom1").unwrap().categorical().unwrap();
-            let c2_col = df.column("chrom2").unwrap().categorical().unwrap();
-            let p1_series = df.column("pos1").unwrap();
-            let p2_series = df.column("pos2").unwrap();
-
-            let mapq_col = if has_mapq {
-                Some(df.column("mapq").unwrap().u8().unwrap())
-            } else {
-                None
-            };
+            // The coordinate loop indexes the same chunk and row in every column.
+            df.align_chunks();
+            let c1_col = df.column("chrom1")?.categorical()?;
+            let c2_col = df.column("chrom2")?.categorical()?;
+            let p1_series = df.column("pos1")?;
+            let p2_series = df.column("pos2")?;
+            let mapq_col = df.column("mapq").ok().map(Column::u8).transpose()?;
 
             let rev1 = c1_col.get_rev_map();
             let phys1_ca = c1_col.physical();
@@ -1953,23 +1923,22 @@ impl PQS {
                 }
             }
 
-            let mut local_shards: Vec<Vec<Contact>> =
-                (0..num_shards).map(|_| Vec::with_capacity(1024)).collect();
+            let mut local_shards = vec![Vec::<Contact>::new(); num_shards];
+            let mut local_cis_splits = HashMap::new();
+            let mut local_depth = HashMap::new();
 
             let seed = 42;
             let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
             macro_rules! load_coordinate_chunks {
                 ($p1_col:expr, $p2_col:expr) => {{
+                    let mut mapq_chunks = mapq_col.map(|mq| mq.downcast_iter());
                     phys1_ca
                         .downcast_iter()
                         .zip(phys2_ca.downcast_iter())
                         .zip($p1_col.downcast_iter())
                         .zip($p2_col.downcast_iter())
-                        .enumerate()
-                        .for_each(|(chunk_idx, (((c1, c2), p1), p2))| {
-                            let mq_chunk = mapq_col
-                                .as_ref()
-                                .map(|mq| mq.downcast_iter().nth(chunk_idx).unwrap());
+                        .for_each(|(((c1, c2), p1), p2)| {
+                            let mq_chunk = mapq_chunks.as_mut().map(|chunks| chunks.next().unwrap());
                             for i in 0..c1.len() {
                                 if let Some(mq) = mq_chunk {
                                     let m = mq.value(i);
@@ -1987,6 +1956,34 @@ impl PQS {
                                 if idx1 != u32::MAX && idx2 != u32::MAX {
                                     let pos1 = p1.value(i) as u64;
                                     let pos2 = p2.value(i) as u64;
+                                    if compute_depth {
+                                        for (id, pos) in [(idx1, pos1), (idx2, pos2)] {
+                                            let bin = (pos / binsize) as usize;
+                                            if single_reader {
+                                                // This file reader owns all depth updates.
+                                                if let Some(cell) = depth[id as usize].get(bin) {
+                                                    let count = cell.load(Ordering::Relaxed);
+                                                    cell.store(count.wrapping_add(1), Ordering::Relaxed);
+                                                }
+                                            } else {
+                                                let count = local_depth.entry((id, bin)).or_insert(0u32);
+                                                *count = count.wrapping_add(1);
+                                            }
+                                        }
+                                    }
+                                    if idx1 == idx2 {
+                                        if output_split_contacts {
+                                            let half = contig_lengths[idx1 as usize] / 2;
+                                            // Keep endpoint order and terminal split indices. A zero
+                                            // half-length is checked after the global count threshold.
+                                            let split1 = pos1.checked_div(half).unwrap_or(0) as u8;
+                                            let split2 = pos2.checked_div(half).unwrap_or(0) as u8;
+                                            *local_cis_splits
+                                                .entry((idx1, split1, split2))
+                                                .or_insert(0u32) += 1;
+                                        }
+                                        continue;
+                                    }
                                     let (fc1, fp1, fc2, fp2) = if idx1 <= idx2 {
                                         (idx1, pos1, idx2, pos2)
                                     } else {
@@ -2030,18 +2027,34 @@ impl PQS {
                         p1_dtype,
                         p2_dtype
                     );
-                    return;
+                    return Ok(());
                 }
             }
 
+            for ((id, bin), count) in local_depth {
+                if let Some(cell) = depth[id as usize].get(bin) {
+                    cell.fetch_add(count, Ordering::Relaxed);
+                }
+            }
+            if !local_cis_splits.is_empty() {
+                let mut totals = cis_split_counts.lock().unwrap();
+                for (key, count) in local_cis_splits {
+                    *totals.entry(key).or_insert(0u32) += count;
+                }
+            }
             for (idx, local_vec) in local_shards.into_iter().enumerate() {
                 if local_vec.is_empty() {
                     continue;
                 }
                 let mut lock = shards[idx].lock().unwrap();
-                lock.extend(local_vec);
+                if lock.is_empty() {
+                    *lock = local_vec;
+                } else {
+                    lock.extend(local_vec);
+                }
             }
-        });
+            Ok(())
+        })?;
 
         let shards = Arc::try_unwrap(shards).expect("Arc unwrap failed");
         let mut shards: Vec<Vec<Contact>> = shards
@@ -2062,42 +2075,6 @@ impl PQS {
             "pairs2clm shard sorting completed in {:.3} s.",
             sort_started.elapsed().as_secs_f64()
         );
-
-        let mut depth: Vec<Vec<AtomicU32>> = Vec::new();
-        let compute_depth = output_depth || (!disable_filter && max_depth_ratio > 0.0);
-
-        if compute_depth {
-            log::info!("Pre-calculating depth of each contig concurrently...");
-            depth = (0..sorted_names.len())
-                .map(|i| {
-                    let size = idx_sizes.get(&(i as u32)).cloned().unwrap_or(0);
-                    let num_bins = (size / binsize + 1) as usize;
-                    let mut v = Vec::with_capacity(num_bins);
-                    for _ in 0..num_bins {
-                        v.push(AtomicU32::new(0));
-                    }
-                    v
-                })
-                .collect();
-
-            shards.par_iter().for_each(|shard_contacts| {
-                for contact in shard_contacts {
-                    let bin1 = contact.p1 / binsize;
-                    let bin2 = contact.p2 / binsize;
-
-                    if let Some(bins) = depth.get(contact.c1 as usize) {
-                        if let Some(cell) = bins.get(bin1 as usize) {
-                            cell.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    if let Some(bins) = depth.get(contact.c2 as usize) {
-                        if let Some(cell) = bins.get(bin2 as usize) {
-                            cell.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            });
-        }
 
         if output_depth {
             let writer = common_writer(format!("{}.depth", output_prefix).as_str());
@@ -2199,8 +2176,38 @@ impl PQS {
         }
 
         let output_started = Instant::now();
+        let write_split_count = |out: &mut dyn std::io::Write, c1, c2,
+                                 (s_idx1, s_idx2): (u8, u8), count: u32| -> std::io::Result<()> {
+            if count < min_contacts {
+                return Ok(());
+            }
+            let scope = 0x5350_4c49_5400_0000u64 ^ ((s_idx1 as u64) << 8) ^ s_idx2 as u64;
+            let copies = expanded_copy_pairs(c1, c2, &copy_indices, scope);
+            let quotient = count as usize / copies.len();
+            let remainder = count as usize % copies.len();
+            for (offset, (copy1, copy2)) in copies.into_iter().enumerate() {
+                let copy_count = quotient + usize::from(offset < remainder);
+                if copy_count > 0 {
+                    writeln!(
+                        out, "{}_{}\t{}_{}\t{}",
+                        sorted_names[copy1 as usize], s_idx1,
+                        sorted_names[copy2 as usize], s_idx2, copy_count
+                    )?;
+                }
+            }
+            Ok(())
+        };
         let split_writer = if output_split_contacts {
-            let w = common_writer(format!("{}.split.contacts.gz", output_prefix).as_str());
+            let mut w = BufWriter::new(common_writer(&format!("{output_prefix}.split.contacts.gz")));
+            for ((id, split1, split2), count) in cis_split_counts.into_inner().unwrap() {
+                if count >= min_contacts && contig_lengths[id as usize] < 2 {
+                    bail!(
+                        "Cannot split contig {:?} shorter than two bases",
+                        sorted_names[id as usize]
+                    );
+                }
+                write_split_count(&mut w, id, id, (split1, split2), count)?;
+            }
             Some(Arc::new(Mutex::new(w)))
         } else {
             None
@@ -2292,54 +2299,16 @@ impl PQS {
                         let &(ref contig1, length1) = idx_contig_sizes.get(&c1).unwrap();
                         let &(ref contig2, length2) = idx_contig_sizes.get(&c2).unwrap();
 
-                        if output_split_contacts {
-                            if group.len() >= min_contacts as usize {
-                                let mut contact_hash = HashMap::new();
-                                for contact in group {
-                                    let split_index1 = (contact.p1 / (length1 / 2)) as u8;
-                                    let split_index2 = (contact.p2 / (length2 / 2)) as u8;
-                                    *contact_hash
-                                        .entry((split_index1, split_index2))
-                                        .or_insert(0) += 1;
-                                }
-
-                                let mut buffer = Vec::with_capacity(4);
-                                for ((s_idx1, s_idx2), count) in contact_hash {
-                                    if count >= min_contacts {
-                                        let scope = 0x5350_4c49_5400_0000u64
-                                            ^ ((s_idx1 as u64) << 8)
-                                            ^ s_idx2 as u64;
-                                        let copy_pairs =
-                                            expanded_copy_pairs(c1, c2, &copy_indices, scope);
-                                        let quotient = count as usize / copy_pairs.len();
-                                        let remainder = count as usize % copy_pairs.len();
-                                        for (copy_offset, (copy1, copy2)) in
-                                            copy_pairs.into_iter().enumerate()
-                                        {
-                                            let copy_count =
-                                                quotient + usize::from(copy_offset < remainder);
-                                            if copy_count == 0 {
-                                                continue;
-                                            }
-                                            let copy_name1 =
-                                                &idx_contig_sizes.get(&copy1).unwrap().0;
-                                            let copy_name2 =
-                                                &idx_contig_sizes.get(&copy2).unwrap().0;
-                                            buffer.push(format!(
-                                                "{}_{}\t{}_{}\t{}\n",
-                                                copy_name1, s_idx1, copy_name2, s_idx2, copy_count
-                                            ));
-                                        }
-                                    }
-                                }
-                                if !buffer.is_empty() {
-                                    let buffer_str = buffer.join("");
-                                    local_split_buf.extend_from_slice(buffer_str.as_bytes());
-                                }
+                        if output_split_contacts && group.len() >= min_contacts as usize {
+                            let mut contact_hash = HashMap::new();
+                            for contact in group {
+                                let split1 = (contact.p1 / (length1 / 2)) as u8;
+                                let split2 = (contact.p2 / (length2 / 2)) as u8;
+                                *contact_hash.entry((split1, split2)).or_insert(0) += 1;
                             }
-                        }
-                        if c1 == c2 {
-                            continue;
+                            for (splits, count) in contact_hash {
+                                write_split_count(&mut local_split_buf, c1, c2, splits, count).unwrap();
+                            }
                         }
 
                         let filtered_vec: Vec<&Contact> =

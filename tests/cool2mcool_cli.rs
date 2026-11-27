@@ -23,6 +23,21 @@ fn cool2mcool_help_exposes_native_generation_options() {
 }
 
 #[test]
+fn cool2mcool_kr_min_resolution_defaults_to_3mb_and_accepts_an_override() {
+    for (extra_args, expected) in [
+        (&[][..], 3_000_000_u64),
+        (&["--kr-min-resolution", "5000"][..], 5_000),
+    ] {
+        let args = ["cphasing-rs", "cool2mcool", "input.cool", "output.mcool"];
+        let matches = cphasing::cli::cli()
+            .try_get_matches_from(args.iter().chain(extra_args))
+            .expect("parse cool2mcool options");
+        let options = matches.subcommand_matches("cool2mcool").unwrap();
+        assert_eq!(options.get_one::<u64>("KR_MIN_RESOLUTION"), Some(&expected));
+    }
+}
+
+#[test]
 fn cool2mcool_rejects_invalid_options_before_reading_input() {
     let threads = run_cool2mcool(&["--threads", "0", "input.cool", "output.mcool"]);
     assert!(!threads.status.success());

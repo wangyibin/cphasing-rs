@@ -15,7 +15,7 @@ use cool2mcool::mcool::BASE_RESOLUTION;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const COOL2MCOOL_DEFAULT_RESOLUTIONS: &str =
     "2500000,1000000,500000,250000,100000,50000,25000,10000,5000,1000";
-const COOL2MCOOL_DEFAULT_KR_MIN_RESOLUTION: &str = "5000";
+const COOL2MCOOL_DEFAULT_KR_MIN_RESOLUTION: &str = "3000000";
 
 #[allow(dead_code)]
 fn non_negative_f64(value: &str) -> Result<f64, String> {
@@ -154,6 +154,8 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "pairs-split",
             "pairs2contacts",
             "pairs2clm",
+            "pairs2cool",
+            "chromcool",
             "pairs2depth",
             "pairs2mnd",
             "pairs2bam",
@@ -471,6 +473,14 @@ pub fn cli() -> Command {
                                 .help("output file, default is stdout"))
                         .arg_required_else_help(true),
         )
+        .subcommand(<crate::chromcool::Options as clap::Args>::augment_args(
+            Command::new("chromcool").about("adjust contig Cooler bins to AGP chromosomes and coarsen").arg_required_else_help(true),
+        ))
+        .subcommand(<crate::pairs2cool::CoolOptions as clap::Args>::augment_args(
+            Command::new("pairs2cool")
+                .about("convert pairs PQS or pairs text to a fixed-resolution Cooler")
+                .arg_required_else_help(true),
+        ))
         .subcommand(
             Command::new("cool2mcool")
                 .display_order(57)
@@ -867,14 +877,21 @@ pub fn cli() -> Command {
                         .arg_required_else_help(true)
                 )
                 .subcommand(
+                    Command::new("query-contacts")
+                        .about("Read unique endpoint pairs (two tab-separated half-labels per line) from stdin")
+                        .long_about("Read unique endpoint pairs from stdin and write one little-endian f64 to stdout per query, in order. NaN marks a missing pair. Exit status 3 requests the CPhasing compatibility parser for noncanonical contact text.")
+                        .arg(arg!(<CONTACTS> "split contacts file (plain or gzip)"))
+                )
+                .subcommand(
                     Command::new("contract-inputs")
                         .about("Contract split contacts and CLM records onto selected GFA blocks.")
                         .arg(Arg::new("MAPPING").long("mapping").required(true).help("precomputed GFA block contraction table"))
                         .arg(Arg::new("CONTACTS").long("contacts").required(true).help("input split contacts"))
-                        .arg(Arg::new("CONTACTS_OUTPUT").long("contacts-output").required(true).help("output contracted split contacts"))
+                        .arg(Arg::new("CONTACTS_OUTPUT").long("contacts-output").required_unless_present("CONTACTS_OUTPUT_DIR").conflicts_with("CONTACTS_OUTPUT_DIR").help("output contracted split contacts"))
+                        .arg(Arg::new("CONTACTS_OUTPUT_DIR").long("contacts-output-dir").requires("CLUSTERS").help("write sorted per-group contacts directly; last common group in cluster-file order wins"))
                         .arg(Arg::new("CLM").long("clm").help("optional input CLM"))
                         .arg(Arg::new("CLM_OUTPUT").long("clm-output").help("output contracted CLM"))
-                        .arg(Arg::new("CLUSTERS").long("clusters").help("cluster table used to route contracted CLM records directly by group"))
+                        .arg(Arg::new("CLUSTERS").long("clusters").help("cluster table for per-group contacts or CLM"))
                         .arg(Arg::new("CLM_OUTPUT_DIR").long("clm-output-dir").help("directory for directly split <group>.clm files"))
                         .arg(Arg::new("TMP_DIR").long("tmp-dir").help("temporary directory"))
                         .arg(

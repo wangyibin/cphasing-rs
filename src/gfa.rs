@@ -128,6 +128,7 @@ fn parse_contact_end(value: &str, line_number: usize) -> Result<(&str, u8)> {
 
 fn aggregate_contact_chunk(
     segments: &SegmentTable,
+    queried_ends: &[[bool; 2]],
     start_line: usize,
     chunk: Vec<u8>,
 ) -> Result<HashMap<EndContactKey, f64>> {
@@ -168,6 +169,12 @@ fn aggregate_contact_chunk(
                 "contact count on line {} must be finite and non-negative",
                 line_number
             );
+        }
+        // A contact touching either queried end can contribute a competitor score.
+        if !queried_ends[segment1 as usize][side1 as usize]
+            && !queried_ends[segment2 as usize][side2 as usize]
+        {
+            continue;
         }
         let key = canonical_contact_key((segment1, side1), (segment2, side2));
         *counts.entry(key).or_insert(0.0) += count;
@@ -326,6 +333,12 @@ pub fn aggregate_gfa_end_contacts(
         lengths,
     };
     let links = parse_gfa_links(gfa_links_path, &segments)?;
+    let mut queried_ends = vec![[false; 2]; segments.names.len()];
+    for &key in &links {
+        let (end1, end2) = contact_ends(key);
+        queried_ends[end1.0 as usize][end1.1 as usize] = true;
+        queried_ends[end2.0 as usize][end2.1 as usize] = true;
+    }
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
@@ -336,7 +349,7 @@ pub fn aggregate_gfa_end_contacts(
             .par_bridge()
             .map(|chunk| {
                 let (start_line, chunk) = chunk?;
-                aggregate_contact_chunk(&segments, start_line, chunk)
+                aggregate_contact_chunk(&segments, &queried_ends, start_line, chunk)
             })
             .try_reduce(HashMap::new, merge_contact_counts)
     })?;
@@ -345,8 +358,12 @@ pub fn aggregate_gfa_end_contacts(
     for (&key, &count) in &counts {
         let score = contact_score(key, count, &segments);
         let (end1, end2) = contact_ends(key);
-        update_top_contacts(&mut top_contacts, end1, key, score);
-        update_top_contacts(&mut top_contacts, end2, key, score);
+        if queried_ends[end1.0 as usize][end1.1 as usize] {
+            update_top_contacts(&mut top_contacts, end1, key, score);
+        }
+        if queried_ends[end2.0 as usize][end2.1 as usize] {
+            update_top_contacts(&mut top_contacts, end2, key, score);
+        }
     }
 
     let mut writer = fast_writer(output_path)?;
@@ -572,11 +589,167 @@ fn parse_half_label(label: &str) -> Option<(&str, usize)> {
     Some((segment, index))
 }
 
+#[derive(Clone, Copy)]
+pub enum ContractedContactsOutput<'a> {
+    File(&'a str),
+    Groups {
+        directory: &'a str,
+        clusters: &'a str,
+    },
+}
+
+struct ContactGroups {
+    names: Vec<String>,
+    // Map each half-label ID to its parent, then to its groups in cluster-file order.
+    parents: Vec<usize>,
+    memberships: Vec<smallvec::SmallVec<[(usize, bool); 1]>>,
+    empty_contact_group: Option<usize>,
+}
+
+impl ContactGroups {
+    fn load(table: &ContactContractionTable, path: &str) -> Result<Self> {
+        let mut groups = indexmap::IndexMap::<String, Vec<String>>::new();
+        for (index, line) in common_reader(path).lines().enumerate() {
+            let line = line?;
+            let mut fields = line.split_whitespace();
+            let name = fields
+                .next()
+                .with_context(|| format!("empty cluster at line {}", index + 1))?;
+            anyhow::ensure!(
+                Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name),
+                "invalid group name for contact output: {name}"
+            );
+            // splitcontacts treats every field following the group name as a member.
+            groups
+                .entry(name.to_owned())
+                .or_default()
+                .extend(fields.map(str::to_owned));
+        }
+
+        let mut ids = HashMap::new();
+        let mut memberships = vec![smallvec::SmallVec::<[(usize, bool); 1]>::new()];
+        for (group, members) in groups.values().enumerate() {
+            for member in members {
+                let parent = *ids.entry(member.as_str()).or_insert_with(|| {
+                    memberships.push(smallvec::SmallVec::new());
+                    memberships.len() - 1
+                });
+                match memberships[parent].last_mut() {
+                    Some((previous, repeated)) if *previous == group => *repeated = true,
+                    _ => memberships[parent].push((group, false)),
+                }
+            }
+        }
+        let parents = table
+            .labels
+            .iter()
+            .map(|label| {
+                let parent = label
+                    .rsplit_once('_')
+                    .map_or(label.as_str(), |(name, _)| name);
+                ids.get(parent).copied().unwrap_or(0)
+            })
+            .collect();
+        let empty_contact_group = table
+            .first_unit
+            .as_ref()
+            .and_then(|unit| ids.get(unit.as_str()))
+            .and_then(|&id| memberships[id].iter().rev().find(|entry| entry.1))
+            .map(|entry| entry.0);
+        drop(ids);
+        Ok(Self {
+            names: groups.into_keys().collect(),
+            parents,
+            memberships,
+            empty_contact_group,
+        })
+    }
+
+    fn destination(&self, left: u32, right: u32) -> Option<usize> {
+        let left = self.parents[left as usize];
+        let right = self.parents[right as usize];
+        let first = &self.memberships[left];
+        let second = &self.memberships[right];
+        if left == right {
+            return first
+                .iter()
+                .rev()
+                .find(|entry| entry.1)
+                .map(|entry| entry.0);
+        }
+        if let ([(a, _)], [(b, _)]) = (first.as_slice(), second.as_slice()) {
+            return (a == b).then_some(*a);
+        }
+        // Last common group wins, as in pair-map insertion with this traversal order.
+        first
+            .iter()
+            .rev()
+            .find(|(group, _)| second.binary_search_by_key(group, |entry| entry.0).is_ok())
+            .map(|entry| entry.0)
+    }
+
+    fn write(
+        &self,
+        directory: &str,
+        table: &ContactContractionTable,
+        counts: HashMap<ContractedContactKey, f64>,
+        saw_mapped: bool,
+        pool: &rayon::ThreadPool,
+    ) -> Result<()> {
+        std::fs::create_dir_all(directory)?;
+        let mut buckets = vec![Vec::new(); self.names.len()];
+        for (key, count) in counts {
+            let group = self
+                .destination(key.0, key.1)
+                .context("missing destination for retained contact")?;
+            buckets[group].push((key, count));
+        }
+        pool.install(|| {
+            buckets
+                .into_par_iter()
+                .enumerate()
+                .try_for_each(|(group, mut rows)| -> Result<()> {
+                    rows.sort_unstable_by_key(|row| row.0);
+                    let path = Path::new(directory)
+                        .join(format!("{}.split.contacts.gz", self.names[group]));
+                    let mut staged = NamedTempFile::new_in(directory)?;
+                    let mut writer =
+                        GzEncoder::new(BufWriter::new(staged.as_file_mut()), Compression::fast());
+                    let mut line = Vec::new();
+                    for ((left, right), count) in rows {
+                        line.clear();
+                        write_contact_record(
+                            &mut line,
+                            &table.labels[left as usize],
+                            &table.labels[right as usize],
+                            count,
+                        )?;
+                        // Match splitcontacts' separate record and newline writes for identical gzip bytes.
+                        writer.write_all(&line[..line.len() - 1])?;
+                        writer.write_all(b"\n")?;
+                    }
+                    if !saw_mapped && self.empty_contact_group == Some(group) {
+                        if let Some(unit) = &table.first_unit {
+                            writeln!(writer, "{unit}_0\t{unit}_1\t0")?;
+                        }
+                    }
+                    writer.finish()?.flush()?;
+                    staged
+                        .persist(&path)
+                        .with_context(|| format!("cannot publish {}", path.display()))?;
+                    Ok(())
+                })
+        })
+    }
+}
+
 fn contract_contact_chunk(
     mapping: &ContactContractionTable,
     start_line: usize,
     chunk: Vec<u8>,
-) -> Result<HashMap<ContractedContactKey, f64>> {
+    groups: Option<&ContactGroups>,
+) -> Result<(HashMap<ContractedContactKey, f64>, bool)> {
+    let mut saw_mapped = false;
     let mut counts = HashMap::<ContractedContactKey, f64>::new();
     // split.contacts is ordered by segment pair.  Cache both segment lookups
     // within each chunk: the left segment commonly spans thousands of rows,
@@ -634,6 +807,10 @@ fn contract_contact_chunk(
                 raw_count, line_number
             )
         })?;
+        saw_mapped = true;
+        if groups.is_some_and(|g| g.destination(mapped1.1, mapped2.1).is_none()) {
+            continue;
+        }
         let key = if mapped1.1 <= mapped2.1 {
             (mapped1.1, mapped2.1)
         } else {
@@ -641,7 +818,7 @@ fn contract_contact_chunk(
         };
         *counts.entry(key).or_insert(0.0) += count;
     }
-    Ok(counts)
+    Ok((counts, saw_mapped))
 }
 
 fn merge_contracted_contacts(
@@ -732,30 +909,44 @@ fn temporary_root(requested: Option<&str>) -> Result<PathBuf> {
 fn remap_contacts(
     mapping: &MappingTable,
     input: &str,
-    output: &str,
+    output: ContractedContactsOutput,
     threads: usize,
     output_threads: usize,
 ) -> Result<()> {
     let contraction = ContactContractionTable::from_mapping(mapping);
+    let (output, groups) = match output {
+        ContractedContactsOutput::File(path) => (path, None),
+        ContractedContactsOutput::Groups { directory, clusters } => {
+            (directory, Some(ContactGroups::load(&contraction, clusters)?))
+        }
+    };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
         .build()
         .context("cannot create contact contraction thread pool")?;
     let aggregation_started = Instant::now();
-    let counts = pool.install(|| {
+    let (counts, saw_mapped) = pool.install(|| {
         ContactChunkReader::new(input)
             .par_bridge()
             .map(|chunk| {
                 let (start_line, chunk) = chunk?;
-                contract_contact_chunk(&contraction, start_line, chunk)
+                contract_contact_chunk(&contraction, start_line, chunk, groups.as_ref())
             })
-            .try_reduce(HashMap::new, merge_contracted_contacts)
+            .try_reduce(|| (HashMap::new(), false), |(left, a), (right, b)| {
+                Ok((merge_contracted_contacts(left, right)?, a || b))
+            })
     })?;
     log::info!(
         "GFA preprocessing timing: contact aggregation: {:.3} s",
         aggregation_started.elapsed().as_secs_f64()
     );
 
+    if let Some(groups) = groups {
+        let started = Instant::now();
+        groups.write(output, &contraction, counts, saw_mapped, &pool)?;
+        log::info!("GFA preprocessing timing: grouped contact output: {:.3} s", started.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let mut contacts = counts.into_iter().collect::<Vec<_>>();
     let sort_started = Instant::now();
     contacts.sort_unstable_by_key(|item| item.0);
@@ -1719,6 +1910,24 @@ pub fn contract_gfa_scaffolding_inputs(
     sort_buffer: &str,
     threads: usize,
 ) -> Result<()> {
+    contract_gfa_inputs(
+        mapping_path, contacts_input, ContractedContactsOutput::File(contacts_output), clm_input,
+        clm_output, cluster_path, clm_output_directory, temporary_directory, sort_buffer, threads,
+    )
+}
+
+pub fn contract_gfa_inputs(
+    mapping_path: &str,
+    contacts_input: &str,
+    contacts_output: ContractedContactsOutput,
+    clm_input: Option<&str>,
+    clm_output: Option<&str>,
+    cluster_path: Option<&str>,
+    clm_output_directory: Option<&str>,
+    temporary_directory: Option<&str>,
+    sort_buffer: &str,
+    threads: usize,
+) -> Result<()> {
     let full_clm_mode = clm_input.is_some() && clm_output.is_some();
     let split_clm_mode =
         clm_input.is_some() && cluster_path.is_some() && clm_output_directory.is_some();
@@ -1838,6 +2047,26 @@ mod tests {
         assert_eq!(
             adjusted_clm_distances(&[2, 10], 5).unwrap().as_ref(),
             [7, 15]
+        );
+    }
+
+    #[test]
+    fn aggregate_contact_chunk_filters_by_end_after_count_validation() {
+        let segments = SegmentTable {
+            ids: HashMap::from([("A".into(), 0), ("B".into(), 1)]),
+            names: vec!["A".into(), "B".into()],
+            lengths: vec![100, 100],
+        };
+        let queried = [[false, true], [false, false]];
+        let contacts = b"A_1\tB_0\t2\nA_0\tB_0\t50\nB_0\tA_1\t3\n";
+        let counts = aggregate_contact_chunk(&segments, &queried, 1, contacts.to_vec()).unwrap();
+        assert_eq!(counts, HashMap::from([((0, 1, 1, 0), 5.0)]));
+
+        let invalid = b"B_1\tA_0\t-2\n";
+        let error = aggregate_contact_chunk(&segments, &queried, 7, invalid.to_vec()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "contact count on line 7 must be finite and non-negative"
         );
     }
 

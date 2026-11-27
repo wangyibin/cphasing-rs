@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 #![allow(unused_variables, unused_assignments)]
+mod reassembly_contacts;
+
 use cphasing::aligner::read_bam;
 use cphasing::alleles::{AllelesFasta, AllelesOptions};
 use cphasing::bam::*;
@@ -18,7 +20,7 @@ use cool2mcool::mcool::{GenerationOptions, Progress, generate};
 use cool2mcool::zoomify::AggregationMode;
 use cphasing::cutsite::cut_site;
 use cphasing::fastx::{Fastx, split_fastq};
-use cphasing::gfa::{aggregate_gfa_end_contacts, contract_gfa_scaffolding_inputs};
+use cphasing::gfa::{aggregate_gfa_end_contacts, contract_gfa_inputs, ContractedContactsOutput};
 use cphasing::kprune::*;
 use cphasing::methy::{modbam2fastq, modify_fasta};
 use cphasing::optimize::{
@@ -369,6 +371,22 @@ fn main() {
                 &output_bam,
                 *threads,
             );
+        }
+        Some(("chromcool", sub_matches)) => {
+            use clap::FromArgMatches;
+            let options = cphasing::chromcool::Options::from_arg_matches(sub_matches).unwrap_or_else(|e| e.exit());
+            if let Err(error) = cphasing::chromcool::run(options) {
+                eprintln!("chromcool: {error:#}");
+                std::process::exit(if error.is::<cphasing::chromcool::Unsupported>() { 3 } else { 1 });
+            }
+        }
+        Some(("pairs2cool", sub_matches)) => {
+            use clap::FromArgMatches;
+            let options = cphasing::pairs2cool::CoolOptions::from_arg_matches(sub_matches).unwrap_or_else(|e| e.exit());
+            if let Err(error) = cphasing::pairs2cool::run(options) {
+                log::error!("pairs2cool: {error:#}");
+                std::process::exit(1);
+            }
         }
         Some(("cool2mcool", sub_matches)) => {
             run_cool2mcool(sub_matches);
@@ -829,6 +847,17 @@ fn main() {
             let _ = split_contacts_by_clusters(&input_contacts, &cluster_file, &output_dir);
         }
         Some(("gfa", gfa_matches)) => match gfa_matches.subcommand() {
+            Some(("query-contacts", sub_matches)) => {
+                let path = sub_matches.get_one::<String>("CONTACTS").expect("required");
+                match reassembly_contacts::scan(path) {
+                    Ok(true) => {}
+                    Ok(false) => std::process::exit(3),
+                    Err(error) => {
+                        log::error!("Failed to query split contacts from {path}: {error:#}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             Some(("aggregate-contacts", sub_matches)) => {
                 let segments = sub_matches.get_one::<String>("SEGMENTS").expect("required");
                 let contacts = sub_matches.get_one::<String>("CONTACTS").expect("required");
@@ -847,9 +876,6 @@ fn main() {
             Some(("contract-inputs", sub_matches)) => {
                 let mapping = sub_matches.get_one::<String>("MAPPING").expect("required");
                 let contacts = sub_matches.get_one::<String>("CONTACTS").expect("required");
-                let contacts_output = sub_matches
-                    .get_one::<String>("CONTACTS_OUTPUT")
-                    .expect("required");
                 let clm = sub_matches.get_one::<String>("CLM").map(String::as_str);
                 let clm_output = sub_matches
                     .get_one::<String>("CLM_OUTPUT")
@@ -865,7 +891,16 @@ fn main() {
                     .get_one::<String>("SORT_BUFFER")
                     .expect("defaulted");
                 let threads = *sub_matches.get_one::<usize>("THREADS").expect("defaulted");
-                if let Err(error) = contract_gfa_scaffolding_inputs(
+                let contacts_output = match sub_matches.get_one::<String>("CONTACTS_OUTPUT_DIR") {
+                    Some(directory) => ContractedContactsOutput::Groups {
+                        directory,
+                        clusters: clusters.expect("required with --contacts-output-dir"),
+                    },
+                    None => ContractedContactsOutput::File(
+                        sub_matches.get_one::<String>("CONTACTS_OUTPUT").expect("required"),
+                    ),
+                };
+                if let Err(error) = contract_gfa_inputs(
                     mapping,
                     contacts,
                     contacts_output,
@@ -2024,6 +2059,12 @@ fn main() {
             let max_q0_ratio = sub_matches.get_one::<f64>("MAX_Q0_RATIO").expect("error");
             let use_cn = sub_matches.get_one::<bool>("USE_CN").expect("error");
 
+            let pqs_input = Path::new(pairs).is_dir();
+            if pqs_input {
+                // Rayon workers decode separate files. Limit Polars' auxiliary pool
+                // before creating any worker threads.
+                unsafe { std::env::set_var("POLARS_MAX_THREADS", "1") };
+            }
             ThreadPoolBuilder::new()
                 .num_threads(*threads)
                 .build_global()
@@ -2034,8 +2075,7 @@ fn main() {
                 false => true,
             };
 
-            // pairs is dir
-            if std::path::Path::new(&pairs).is_dir() {
+            if pqs_input {
                 let p = PQS::new(&pairs);
                 match p.is_pqs() {
                     true => {

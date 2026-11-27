@@ -442,6 +442,60 @@ fn is_concat_pqs(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Use the input dictionary directly when a shard already stores categorical labels.
+fn pair_categories(
+    column: &polars::prelude::Column,
+    default: Option<&str>,
+) -> polars::prelude::PolarsResult<polars::prelude::CategoricalChunked> {
+    use polars::prelude::*;
+
+    let series = column.as_materialized_series();
+    if let Some(cats) = series.try_categorical() {
+        if default.is_none() || cats.null_count() == 0 {
+            return Ok(cats.to_local());
+        }
+    }
+    let mut strings = series.cast(&DataType::String)?;
+    if let Some(default) = default.filter(|_| strings.null_count() > 0) {
+        strings = StringChunked::from_iter_values(
+            strings.name().clone(),
+            strings
+                .str()?
+                .into_iter()
+                .map(|label| label.unwrap_or(default)),
+        )
+        .into_series();
+    }
+    Ok(strings
+        .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))?
+        .categorical()?
+        .to_local())
+}
+
+/// Preserve the column-specific dictionary and its first-appearance order.
+fn pair_label_column(
+    name: &str,
+    categories: &polars::prelude::CategoricalChunked,
+    mut indices: Vec<polars::prelude::IdxSize>,
+) -> polars::prelude::PolarsResult<polars::prelude::Series> {
+    use polars::prelude::*;
+
+    let source_labels = categories.get_rev_map();
+    let mut labels = Vec::new();
+    let mut remap = vec![None; source_labels.len()];
+    for idx in &mut indices {
+        let source = *idx;
+        *idx = *remap[source as usize].get_or_insert_with(|| {
+            let code = labels.len() as IdxSize;
+            labels.push(source_labels.get(source as u32));
+            code
+        });
+    }
+    let dictionary = Series::new(name.into(), labels)
+        .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))?;
+    dictionary.take(&IdxCa::from_vec(PlSmallStr::EMPTY, indices))
+}
+
 fn concat_pqs_files(path: &Path) -> anyResult<Vec<std::path::PathBuf>> {
     let q0 = path.join("q0");
     let mut files = std::fs::read_dir(&q0)
@@ -2056,8 +2110,14 @@ impl PoreCTable {
         let q0_total = Arc::new(AtomicU64::new(0));
         let q1_total = Arc::new(AtomicU64::new(0));
         let concatemer_summary = Arc::new(Mutex::new(ConcatemerSummary::new()));
-        let writer_workers = (threads / 2).clamp(1, 4);
-        let transform_workers = threads.saturating_sub(writer_workers).max(1);
+        // Larger row groups amortize chromosome dictionaries across more pairs.
+        const PAIR_ROW_GROUP_SIZE: usize = 1 << 20;
+        let compression = ParquetCompression::Zstd(Some(ZstdLevel::try_new(1)?));
+        let writer_workers = (threads / 2).clamp(1, 4).min(shards.len());
+        let transform_workers = threads
+            .saturating_sub(writer_workers)
+            .max(1)
+            .min(shards.len());
         let (raw_sender, raw_receiver) = bounded::<(usize, DataFrame)>(2);
         let (pairs_sender, pairs_receiver) =
             bounded::<(usize, DataFrame, HashMap<u32, u64>)>(writer_workers);
@@ -2080,6 +2140,8 @@ impl PoreCTable {
                     let q0_count = pairs.height();
                     let q0_path = output_path.join(format!("q0/{shard_id}.parquet"));
                     ParquetWriter::new(File::create(&q0_path)?)
+                        .with_row_group_size(Some(PAIR_ROW_GROUP_SIZE))
+                        .with_compression(compression)
                         .finish(&mut pairs)
                         .with_context(|| format!("failed to write {}", q0_path.display()))?;
                     q0_total.fetch_add(q0_count as u64, AtomOrdering::Relaxed);
@@ -2093,6 +2155,8 @@ impl PoreCTable {
                     if q1_count > 0 {
                         let q1_path = output_path.join(format!("q1/{shard_id}.parquet"));
                         ParquetWriter::new(File::create(&q1_path)?)
+                            .with_row_group_size(Some(PAIR_ROW_GROUP_SIZE))
+                            .with_compression(compression)
                             .finish(&mut q1_pairs)
                             .with_context(|| format!("failed to write {}", q1_path.display()))?;
                     }
@@ -2114,18 +2178,29 @@ impl PoreCTable {
             let sender = pairs_sender.clone();
             transform_handles.push(thread::spawn(move || -> anyResult<()> {
                 while let Ok((shard_id, frame)) = receiver.recv() {
-                    let read_idx = frame.column("read_idx")?.as_materialized_series().u64()?;
-                    let read_start = frame.column("read_start")?.as_materialized_series().u32()?;
-                    let strand_series = frame
-                        .column("strand")?
+                    let read_idx = frame
+                        .column("read_idx")?
                         .as_materialized_series()
-                        .cast(&DataType::String)?;
-                    let strand = strand_series.str()?;
-                    let chrom_series = frame
-                        .column("chrom")?
+                        .u64()?
+                        .rechunk();
+                    if read_idx.null_count() != 0 {
+                        let row = read_idx
+                            .as_ref()
+                            .into_iter()
+                            .position(|idx| idx.is_none())
+                            .unwrap();
+                        bail!("null read_idx at row {row}");
+                    }
+                    let read_ids = read_idx.cont_slice()?;
+                    let read_start = frame
+                        .column("read_start")?
                         .as_materialized_series()
-                        .cast(&DataType::String)?;
-                    let chrom = chrom_series.str()?;
+                        .u32()?
+                        .fill_null_with_values(0)?;
+                    let read_start = read_start.rechunk();
+                    let read_starts = read_start.cont_slice()?;
+                    let strand = pair_categories(frame.column("strand")?, Some("+"))?;
+                    let chrom = pair_categories(frame.column("chrom")?, None)?;
                     let start_source = frame.column("start")?.as_materialized_series();
                     let end_source = frame.column("end")?.as_materialized_series();
                     let native_u32_positions = use_u32_positions
@@ -2153,9 +2228,8 @@ impl PoreCTable {
                         .u8()?;
 
                     let estimated_pairs = frame.height().saturating_mul(2);
-                    let mut pair_ids = Vec::<u64>::with_capacity(estimated_pairs);
-                    let mut chrom1 = Vec::<&str>::with_capacity(estimated_pairs);
-                    let mut chrom2 = Vec::<&str>::with_capacity(estimated_pairs);
+                    let mut chrom1 = Vec::<IdxSize>::with_capacity(estimated_pairs);
+                    let mut chrom2 = Vec::<IdxSize>::with_capacity(estimated_pairs);
                     let mut pos1_u32 = Vec::<u32>::with_capacity(
                         native_u32_positions.then_some(estimated_pairs).unwrap_or(0),
                     );
@@ -2172,104 +2246,91 @@ impl PoreCTable {
                             .then_some(estimated_pairs)
                             .unwrap_or(0),
                     );
-                    let mut strand1 = Vec::<&str>::with_capacity(estimated_pairs);
-                    let mut strand2 = Vec::<&str>::with_capacity(estimated_pairs);
+                    let mut strand1 = Vec::<IdxSize>::with_capacity(estimated_pairs);
+                    let mut strand2 = Vec::<IdxSize>::with_capacity(estimated_pairs);
                     let mut pair_mapq = Vec::<u8>::with_capacity(estimated_pairs);
-                    let mut local_pair_id = 0u64;
                     let shard_id_prefix = (shard_id as u64)
                         .checked_shl(48)
                         .ok_or_else(|| anyhow!("pair shard id overflow: {shard_id}"))?;
                     let mut local_summary = HashMap::<u32, u64>::new();
 
+                    let mut rows = Vec::new();
+                    let mut endpoints = Vec::new();
                     let mut group_start = 0usize;
                     while group_start < frame.height() {
-                        let group_read_idx = read_idx
-                            .get(group_start)
-                            .ok_or_else(|| anyhow!("null read_idx at row {group_start}"))?;
+                        let group_read_idx = read_ids[group_start];
                         let mut group_end = group_start + 1;
-                        while group_end < frame.height()
-                            && read_idx.get(group_end) == Some(group_read_idx)
-                        {
+                        while group_end < frame.height() && read_ids[group_end] == group_read_idx {
                             group_end += 1;
                         }
-                        let mut rows = (group_start..group_end).collect::<Vec<_>>();
-                        let order = rows.len();
+                        let order = group_end - group_start;
                         if order >= min_order && order < max_order {
                             *local_summary.entry(order as u32).or_insert(0) += 1;
-                            rows.sort_unstable_by_key(|&row| read_start.get(row).unwrap_or(0));
-                            for left in 0..order {
-                                for right in left + 1..order {
-                                    let row1 = rows[left];
-                                    let row2 = rows[right];
-                                    local_pair_id =
-                                        local_pair_id.checked_add(1).ok_or_else(|| {
-                                            anyhow!("pair id overflow in shard {shard_id}")
-                                        })?;
-                                    if local_pair_id >= (1u64 << 48) {
-                                        bail!("too many pairs in shard {shard_id}");
-                                    }
-                                    pair_ids.push(shard_id_prefix | local_pair_id);
-                                    chrom1.push(
-                                        chrom
-                                            .get(row1)
-                                            .ok_or_else(|| anyhow!("null chrom at row {row1}"))?,
-                                    );
-                                    chrom2.push(
-                                        chrom
-                                            .get(row2)
-                                            .ok_or_else(|| anyhow!("null chrom at row {row2}"))?,
-                                    );
-                                    if native_u32_positions {
-                                        let start = start_u32.as_ref().unwrap();
-                                        let end = end_u32.as_ref().unwrap();
-                                        pos1_u32.push(
-                                            ((start.get(row1).unwrap_or(0) as u64
-                                                + end.get(row1).unwrap_or(0) as u64)
-                                                >> 1)
-                                                as u32,
-                                        );
-                                        pos2_u32.push(
-                                            ((start.get(row2).unwrap_or(0) as u64
-                                                + end.get(row2).unwrap_or(0) as u64)
-                                                >> 1)
-                                                as u32,
-                                        );
+                            rows.clear();
+                            rows.extend(group_start..group_end);
+                            rows.sort_unstable_by_key(|&row| read_starts[row]);
+                            endpoints.clear();
+                            if order >= 2 {
+                                for &row in &rows {
+                                    let midpoint = if native_u32_positions {
+                                        let start =
+                                            start_u32.as_ref().unwrap().get(row).unwrap_or(0);
+                                        let end = end_u32.as_ref().unwrap().get(row).unwrap_or(0);
+                                        (u64::from(start) + u64::from(end)) >> 1
                                     } else {
-                                        let start = start_u64.as_ref().unwrap();
-                                        let end = end_u64.as_ref().unwrap();
-                                        pos1_u64.push(
-                                            (start.get(row1).unwrap_or(0)
-                                                + end.get(row1).unwrap_or(0))
-                                                >> 1,
-                                        );
-                                        pos2_u64.push(
-                                            (start.get(row2).unwrap_or(0)
-                                                + end.get(row2).unwrap_or(0))
-                                                >> 1,
-                                        );
+                                        let start =
+                                            start_u64.as_ref().unwrap().get(row).unwrap_or(0);
+                                        let end = end_u64.as_ref().unwrap().get(row).unwrap_or(0);
+                                        (start + end) >> 1
+                                    };
+                                    endpoints.push((
+                                        chrom
+                                            .physical()
+                                            .get(row)
+                                            .ok_or_else(|| anyhow!("null chrom at row {row}"))?,
+                                        midpoint,
+                                        strand.physical().get(row).ok_or_else(|| {
+                                            anyhow!("missing strand code at row {row}")
+                                        })?,
+                                        mapq.get(row).unwrap_or(0),
+                                    ));
+                                }
+                            }
+                            for (index, &(c1, p1, s1, q1)) in endpoints.iter().enumerate() {
+                                for &(c2, p2, s2, q2) in &endpoints[index + 1..] {
+                                    chrom1.push(c1);
+                                    chrom2.push(c2);
+                                    if native_u32_positions {
+                                        pos1_u32.push(p1 as u32);
+                                        pos2_u32.push(p2 as u32);
+                                    } else {
+                                        pos1_u64.push(p1);
+                                        pos2_u64.push(p2);
                                     }
-                                    strand1.push(strand.get(row1).unwrap_or("+"));
-                                    strand2.push(strand.get(row2).unwrap_or("+"));
-                                    pair_mapq.push(
-                                        mapq.get(row1)
-                                            .unwrap_or(0)
-                                            .min(mapq.get(row2).unwrap_or(0)),
-                                    );
+                                    strand1.push(s1);
+                                    strand2.push(s2);
+                                    pair_mapq.push(q1.min(q2));
                                 }
                             }
                         }
                         group_start = group_end;
                     }
 
-                    if pair_ids.is_empty() {
+                    if pair_mapq.is_empty() {
                         continue;
                     }
-                    let pair_ids =
-                        Series::new("read_idx".into(), pair_ids).cast(&DataType::String)?;
-                    let chrom1 = Series::new("chrom1".into(), chrom1)
-                        .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))?;
-                    let chrom2 = Series::new("chrom2".into(), chrom2)
-                        .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))?;
+                    let pair_count = pair_mapq.len() as u64;
+                    if pair_count >= (1u64 << 48) {
+                        bail!("too many pairs in shard {shard_id}");
+                    }
+                    let pair_ids = UInt64Chunked::from_iter_values(
+                        "read_idx".into(),
+                        (1..=pair_count).map(|local_id| shard_id_prefix | local_id),
+                    )
+                    .into_series()
+                    .cast(&DataType::String)?;
+                    let chrom1 = pair_label_column("chrom1", &chrom, chrom1)?;
+                    let chrom2 = pair_label_column("chrom2", &chrom, chrom2)?;
                     let pos1 = if native_u32_positions {
                         Series::new("pos1".into(), pos1_u32)
                     } else {
@@ -2288,10 +2349,8 @@ impl PoreCTable {
                             &DataType::UInt64
                         })?
                     };
-                    let strand1 = Series::new("strand1".into(), strand1)
-                        .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))?;
-                    let strand2 = Series::new("strand2".into(), strand2)
-                        .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))?;
+                    let strand1 = pair_label_column("strand1", &strand, strand1)?;
+                    let strand2 = pair_label_column("strand2", &strand, strand2)?;
                     let pairs = DataFrame::new(vec![
                         pair_ids.into(),
                         chrom1.into(),

@@ -39,7 +39,11 @@ fn gfa_contacts_cli_aggregates_end_evidence() {
     let links = directory.path().join("links.tsv");
     let output = directory.path().join("output.tsv");
     fs::write(&segments, "A\t100\nB\t200\nC\t100\n").unwrap();
-    fs::write(&contacts, "A_1\tB_0\t2\nB_0\tA_1\t3\nA_1\tC_0\t10\n").unwrap();
+    fs::write(
+        &contacts,
+        "A_1\tB_0\t2\nB_0\tA_1\t3\nA_1\tC_0\t10\nC_1\tB_0\t8\n",
+    )
+    .unwrap();
     fs::write(&links, "A\tR\tB\tL\n").unwrap();
 
     let result = Command::new(env!("CARGO_BIN_EXE_cphasing-rs"))
@@ -63,7 +67,7 @@ fn gfa_contacts_cli_aggregates_end_evidence() {
     );
     assert_eq!(
         fs::read_to_string(output).unwrap(),
-        "#Segment1\tEnd1\tSegment2\tEnd2\tCount\tScore\tCompetitor1\tCompetitor2\nA\tR\tB\tL\t5\t0.001\t0.004\t0\n"
+        "#Segment1\tEnd1\tSegment2\tEnd2\tCount\tScore\tCompetitor1\tCompetitor2\nA\tR\tB\tL\t5\t0.001\t0.004\t0.0016\n"
     );
 }
 
@@ -294,4 +298,110 @@ D\tD\tD_0\tD_1\t+\t0\t0\t-\t0\t0\n",
         "block+ D+\t1\t234\n"
     );
     assert_eq!(clmb_as_text(output_dir.join("group3.clmb")), "");
+}
+
+#[test]
+fn grouped_contacts_use_last_common_group_and_preserve_sorted_counts() {
+    use std::io::Read;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mapping = dir.join("map");
+    let clusters = dir.join("clusters");
+    let contacts = dir.join("contacts");
+    let groups = dir.join("groups");
+    fs::write(&mapping, ["A", "B", "C", "D"].map(|s|
+        format!("{s}\t{s}\t{s}_0\t{s}_1\t+\t0\t0\t-\t0\t0\n")).concat()).unwrap();
+    fs::write(&clusters, "first A A B\nlast A B C\nempty\n").unwrap();
+    for (input, first, last) in [
+        ("C_0\tB_0\t1\nA_0\tB_1\t1.25\nB_1\tA_0\t2.5\n", "", "A_0\tB_1\t3.75\nB_0\tC_0\t1\n"),
+        ("D_0\tC_1\t1\n", "", ""),
+        ("", "A_0\tA_1\t0\n", ""),
+    ] {
+        fs::write(&contacts, input).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_cphasing-rs"))
+            .args(["gfa", "contract-inputs", "--contacts"]).arg(&contacts)
+            .arg("--mapping").arg(&mapping).arg("--clusters").arg(&clusters)
+            .arg("--contacts-output-dir").arg(&groups).args(["-t", "2"]).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        for (group, expected) in [("first", first), ("last", last), ("empty", "")] {
+            let file = fs::File::open(groups.join(format!("{group}.split.contacts.gz"))).unwrap();
+            let mut actual = String::new();
+            flate2::read::GzDecoder::new(file).read_to_string(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn grouped_gzip_matches_splitcontacts_across_compression_blocks() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mapping = dir.join("mapping.tsv");
+    let clusters = dir.join("clusters.txt");
+    let contacts = dir.join("contacts.tsv");
+    let grouped = dir.join("grouped");
+    let baseline = dir.join("baseline");
+    fs::create_dir(&baseline).unwrap();
+    let names: Vec<_> = (0..160).map(|i| format!("segment{i:03}")).collect();
+    fs::write(&clusters, format!("chr {}\n", names.join(" "))).unwrap();
+    let mut map = fs::File::create(&mapping).unwrap();
+    let mut rows = std::io::BufWriter::new(fs::File::create(&contacts).unwrap());
+    for (i, a) in names.iter().enumerate() {
+        writeln!(map, "{a}\t{a}\t{a}_0\t{a}_1\t+\t0\t0\t-\t0\t0").unwrap();
+        for (j, b) in names.iter().enumerate().skip(i + 1) {
+            writeln!(rows, "{a}_0\t{b}_1\t{}", (i * j) % 997).unwrap();
+        }
+    }
+    rows.flush().unwrap();
+    let binary = env!("CARGO_BIN_EXE_cphasing-rs");
+    let split = Command::new(binary)
+        .current_dir(&baseline)
+        .arg("splitcontacts").arg(&contacts).arg(&clusters)
+        .output().unwrap();
+    assert!(split.status.success(), "{}", String::from_utf8_lossy(&split.stderr));
+    let contract = Command::new(binary)
+        .args(["gfa", "contract-inputs", "--mapping"]).arg(&mapping)
+        .arg("--contacts").arg(&contacts).arg("--clusters").arg(&clusters)
+        .arg("--contacts-output-dir").arg(&grouped).args(["-t", "2"])
+        .output().unwrap();
+    assert!(contract.status.success(), "{}", String::from_utf8_lossy(&contract.stderr));
+    let name = "chr.split.contacts.gz";
+    assert!(fs::read(grouped.join(name)).unwrap() == fs::read(baseline.join(name)).unwrap());
+}
+
+#[test]
+fn query_contacts_preserves_order_zero_and_missing_values() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let contacts = dir.path().join("input.tsv");
+    let run = |text: &str| {
+        fs::write(&contacts, text).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cphasing-rs"))
+            .args(["gfa", "query-contacts"])
+            .arg(&contacts)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"A_0\tB_1\nA_1\tB_1\nC_0\tB_1\n").unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    };
+    let output = run("B_1\tA_0\t1e16\nA_0\tB_1\t1\nB_1\tA_0\t1\nB_1\tA_1\t0");
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 24);
+    let values: Vec<_> = output.stdout.chunks_exact(8)
+        .map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect();
+    assert_eq!(&values[..2], &[1e16, 0.0]);
+    assert!(values[2].is_nan());
+
+    let unsupported = run("A_0\tB_1\t1\nunrequested_0\tX_1\t-1\n");
+    assert_eq!(unsupported.status.code(), Some(3));
+    assert!(unsupported.stdout.is_empty());
 }
