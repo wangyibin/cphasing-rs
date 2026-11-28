@@ -1,0 +1,104 @@
+name: Publish built release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Release workflow run ID containing the finished artifacts
+        required: true
+        type: string
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-built-release-${{ inputs.run_id || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # A maintainer can retry just the old announce job, or supply its run ID.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+       github.event.workflow_run.run_attempt > 1 && github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      BUILD_RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+    steps:
+      - name: Verify the source workflow and completed host job
+        shell: bash
+        run: |
+          [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]
+          run="repos/$GH_REPO/actions/runs/$BUILD_RUN_ID"
+          gh api "$run" > "$RUNNER_TEMP/build-run.json"
+          jq -e --arg repo "$GH_REPO" '
+            .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and
+            .head_repository.full_name == $repo and .status == "completed"
+          ' "$RUNNER_TEMP/build-run.json" > /dev/null
+          branch=$(jq -r .head_branch "$RUNNER_TEMP/build-run.json")
+          if [[ "$branch" != "$DEFAULT_BRANCH" ]]; then
+            ref_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$branch" --jq .sha)
+            jq -e --arg sha "$ref_sha" '.head_sha == $sha' "$RUNNER_TEMP/build-run.json" > /dev/null
+          fi
+          gh api --paginate --slurp "$run/jobs?filter=all&per_page=100" |
+            jq -e 'any(.[].jobs[]; .name == "host" and .conclusion == "success")' > /dev/null
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN_ID }}
+          pattern: artifacts-build-*
+          merge-multiple: true
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN_ID }}
+          name: artifacts-dist-manifest
+          path: artifacts
+
+      - name: Verify and publish the saved artifacts
+        working-directory: artifacts
+        shell: bash
+        run: |
+          tag=$(jq -er .announcement_tag dist-manifest.json)
+          git check-ref-format "refs/tags/$tag"
+          tag_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+          source_sha=$(python3 -c 'import tarfile; print(tarfile.open("source.tar.gz").pax_headers.get("comment", ""))')
+          [[ "$source_sha" == "$tag_sha" ]] || { echo "Source archive does not match tag $tag" >&2; exit 1; }
+          sha256sum --check --strict sha256.sum
+          jq -r '.artifacts[] | select(.checksums.sha256) | "\(.checksums.sha256)  \(.name)"' dist-manifest.json |
+            sha256sum --check --strict
+
+          jq -er '.artifacts | keys[]' dist-manifest.json > "$RUNNER_TEMP/release-files"
+          mapfile -t files < "$RUNNER_TEMP/release-files"
+          files+=(dist-manifest.json)
+          for file in "${files[@]}"; do
+            [[ "$file" != */* && -f "$file" && ! -L "$file" ]] || { echo "Invalid release asset: $file" >&2; exit 1; }
+          done
+          if ! gh release view "$tag" --json tagName > /dev/null 2>&1; then
+            title=$(jq -er .announcement_title dist-manifest.json)
+            jq -er .announcement_github_body dist-manifest.json > "$RUNNER_TEMP/notes.txt"
+            flags=(--verify-tag)
+            if jq -e .announcement_is_prerelease dist-manifest.json > /dev/null; then flags+=(--prerelease); fi
+            gh release create "$tag" "${flags[@]}" --title "$title" --notes-file "$RUNNER_TEMP/notes.txt" "${files[@]}"
+          fi
+
+          gh api "repos/$GH_REPO/releases/tags/$tag" > "$RUNNER_TEMP/published.json"
+          for file in "${files[@]}"; do
+            sum=$(sha256sum -- "$file")
+            jq -e --arg name "$file" --arg digest "sha256:${sum%% *}" '
+              .draft == false and any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+            ' "$RUNNER_TEMP/published.json" > /dev/null || { echo "Published asset mismatch: $file" >&2; exit 1; }
+          done
+          jq -r .html_url "$RUNNER_TEMP/published.json"

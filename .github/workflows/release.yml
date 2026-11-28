@@ -55,6 +55,7 @@ jobs:
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       source_commit: ${{ steps.source.outputs.commit }}
+      existing_tag: ${{ steps.release_tag.outputs.ref }}
       tag: ${{ (inputs.tag != 'dry-run' && inputs.tag) || '' }}
       tag-flag: ${{ inputs.tag && inputs.tag != 'dry-run' && format('--tag={0}', inputs.tag) || '' }}
       publishing: ${{ inputs.tag && inputs.tag != 'dry-run' }}
@@ -339,9 +340,17 @@ jobs:
           PRERELEASE_FLAG: "${{ fromJson(needs.host.outputs.val).announcement_is_prerelease && '--prerelease' || '' }}"
           ANNOUNCEMENT_TITLE: "${{ fromJson(needs.host.outputs.val).announcement_title }}"
           ANNOUNCEMENT_BODY: "${{ fromJson(needs.host.outputs.val).announcement_github_body }}"
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          EXISTING_TAG: ${{ needs.plan.outputs.existing_tag }}
           RELEASE_COMMIT: ${{ needs.plan.outputs.source_commit }}
         run: |
           # Write and read notes from a file to avoid quoting breaking things
           echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
 
-          gh release create "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          target=(--target "$RELEASE_COMMIT")
+          if [[ -n "$EXISTING_TAG" ]]; then
+            tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$EXISTING_TAG" --jq .sha)
+            [[ "$tag_commit" == "$RELEASE_COMMIT" ]] || { echo "Release tag moved after the build" >&2; exit 1; }
+            target=(--verify-tag)
+          fi
+          gh release create "$RELEASE_TAG" "${target[@]}" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
