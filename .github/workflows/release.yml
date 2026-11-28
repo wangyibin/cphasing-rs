@@ -54,14 +54,29 @@ jobs:
     runs-on: "ubuntu-latest"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
+      source_commit: ${{ steps.source.outputs.commit }}
       tag: ${{ (inputs.tag != 'dry-run' && inputs.tag) || '' }}
       tag-flag: ${{ inputs.tag && inputs.tag != 'dry-run' && format('--tag={0}', inputs.tag) || '' }}
       publishing: ${{ inputs.tag && inputs.tag != 'dry-run' }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Look up the release tag
+        id: release_tag
+        if: ${{ inputs.tag && inputs.tag != 'dry-run' }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq -- "$ref" <<< "$refs"; then
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        id: source
         with:
+          ref: ${{ steps.release_tag.outputs.ref }}
           submodules: recursive
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
@@ -121,6 +136,7 @@ jobs:
           git config --global core.longpaths true
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.source_commit }}
           submodules: recursive
           
       - name: Install Rust toolchain
@@ -151,10 +167,10 @@ jobs:
         run: |
           # CMake >= 3.28 reads this environment variable for try_run() and
           # generated executables such as HDF5's H5detect/H5make_libsettings.
-          sudo apt-get install -y cmake qemu-user-static
+          sudo apt-get install -y cmake qemu-user
           case "$DIST_TARGETS" in
-            x86_64-unknown-linux-musl) emulator=/usr/bin/qemu-x86_64-static ;;
-            aarch64-unknown-linux-musl) emulator=/usr/bin/qemu-aarch64-static ;;
+            x86_64-unknown-linux-musl) emulator=/usr/bin/qemu-x86_64 ;;
+            aarch64-unknown-linux-musl) emulator=/usr/bin/qemu-aarch64 ;;
             *) echo "Unsupported HDF5 cross-compilation target: $DIST_TARGETS" >&2; exit 1 ;;
           esac
           test -x "$emulator"
@@ -210,6 +226,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.source_commit }}
           submodules: recursive
       - name: Install cached dist
         uses: actions/download-artifact@v4
@@ -259,6 +276,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.source_commit }}
           submodules: recursive
       - name: Install cached dist
         uses: actions/download-artifact@v4
@@ -303,6 +321,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.source_commit }}
           submodules: recursive
       # Create a GitHub Release while uploading all files to it
       - name: "Download GitHub Artifacts"
@@ -320,7 +339,7 @@ jobs:
           PRERELEASE_FLAG: "${{ fromJson(needs.host.outputs.val).announcement_is_prerelease && '--prerelease' || '' }}"
           ANNOUNCEMENT_TITLE: "${{ fromJson(needs.host.outputs.val).announcement_title }}"
           ANNOUNCEMENT_BODY: "${{ fromJson(needs.host.outputs.val).announcement_github_body }}"
-          RELEASE_COMMIT: "${{ github.sha }}"
+          RELEASE_COMMIT: ${{ needs.plan.outputs.source_commit }}
         run: |
           # Write and read notes from a file to avoid quoting breaking things
           echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
