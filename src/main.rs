@@ -20,7 +20,9 @@ use cool2mcool::mcool::{GenerationOptions, Progress, generate};
 use cool2mcool::zoomify::AggregationMode;
 use cphasing::cutsite::cut_site;
 use cphasing::fastx::{Fastx, split_fastq};
-use cphasing::gfa::{aggregate_gfa_end_contacts, contract_gfa_inputs, ContractedContactsOutput};
+use cphasing::gfa::{
+    ContractedContactsOutput, aggregate_gfa_end_contacts, contract_gfa_inputs, strip_gfa_sequences,
+};
 use cphasing::kprune::*;
 use cphasing::methy::{modbam2fastq, modify_fasta};
 use cphasing::optimize::{
@@ -271,6 +273,15 @@ fn main() {
         Some(("align", sub_matches)) => {
             if let Err(error) = cphasing::align::run(sub_matches) {
                 log::error!("align: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        Some(("topo-engine", sub_matches)) => {
+            // Prevent Polars internal threadpool from oversubscribing against outer Rayon shard parallelism.
+            // Safe here because main() is still single-threaded before any worker pool starts.
+            unsafe { std::env::set_var("POLARS_MAX_THREADS", "1") };
+            if let Err(error) = cphasing::topo_engine::run(sub_matches) {
+                log::error!("topo-engine: {error:#}");
                 std::process::exit(1);
             }
         }
@@ -913,6 +924,16 @@ fn main() {
                     threads,
                 ) {
                     log::error!("GFA input contraction failed: {:#}", error);
+                    std::process::exit(1);
+                }
+            }
+            Some(("strip-seq", sub_matches)) => {
+                let gfa = sub_matches.get_one::<String>("GFA").expect("required");
+                let output = sub_matches.get_one::<String>("OUTPUT").expect("defaulted");
+                let topology_only = sub_matches.get_flag("TOPOLOGY_ONLY");
+                let threads = *sub_matches.get_one::<usize>("THREADS").expect("defaulted");
+                if let Err(error) = strip_gfa_sequences(gfa, output, topology_only, threads) {
+                    log::error!("GFA strip-seq failed: {:#}", error);
                     std::process::exit(1);
                 }
             }
@@ -2416,6 +2437,19 @@ fn main() {
             chromsizes.sort_by(|a, b| a.0.cmp(&b.0));
             for (k, v) in chromsizes {
                 writer.write(format!("{}\t{}\n", k, v).as_bytes()).unwrap();
+            }
+        }
+
+        Some(("agp2fasta", sub_matches)) => {
+            let agp = sub_matches.get_one::<String>("AGP").expect("required");
+            let fasta = sub_matches.get_one::<String>("FASTA").expect("required");
+            let output = sub_matches.get_one::<String>("OUTPUT").expect("required");
+            let skip_gap = sub_matches.get_flag("SKIP_GAP");
+            if let Err(err) =
+                cphasing::fastx::agp2fasta(Path::new(agp), Path::new(fasta), output, skip_gap)
+            {
+                log::error!("agp2fasta failed: {err:#}");
+                std::process::exit(1);
             }
         }
 

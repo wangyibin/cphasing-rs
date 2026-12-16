@@ -427,6 +427,7 @@ fn rapidgzip_reader(
         .arg("--verify")
         .arg("-q")
         .arg("-c")
+        .arg("--")
         .arg(file_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -557,6 +558,120 @@ pub fn common_reader(file: &str) -> Box<dyn BufRead + Send + 'static> {
     }
 }
 
+fn read_prefix<R: StdRead>(reader: &mut R, dst: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0usize;
+    while n < dst.len() {
+        match reader.read(&mut dst[n..]) {
+            Ok(0) => break,
+            Ok(got) => n += got,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(n)
+}
+
+pub fn open_buf_reader(file: &str, threads: usize) -> anyResult<Box<dyn BufRead + Send + 'static>> {
+    use anyhow::{Context, bail};
+
+    const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
+    if file == "-" {
+        let mut stdin = io::stdin();
+        let mut prefix = [0u8; 2];
+        let n = read_prefix(&mut stdin, &mut prefix).context("failed to read stdin")?;
+        let is_gz = n == 2 && prefix == [0x1F, 0x8B];
+        let chained = PrependThenReader {
+            head: Cursor::new(prefix[..n].to_vec()),
+            tail: stdin,
+        };
+        if is_gz {
+            return Ok(Box::new(BufReader::with_capacity(
+                STREAM_BUFFER_SIZE,
+                read::MultiGzDecoder::new(chained),
+            )));
+        }
+        return Ok(Box::new(BufReader::with_capacity(
+            STREAM_BUFFER_SIZE,
+            chained,
+        )));
+    }
+
+    let file_path = Path::new(file);
+    let meta = std::fs::metadata(file_path)
+        .with_context(|| format!("failed to access input `{}`", file_path.display()))?;
+    if meta.is_dir() {
+        bail!("input path `{}` is a directory", file_path.display());
+    }
+
+    let mut fp = File::open(file_path)
+        .with_context(|| format!("failed to open input `{}`", file_path.display()))?;
+    let mut prefix = [0u8; 4];
+    let n = read_prefix(&mut fp, &mut prefix)
+        .with_context(|| format!("failed to read input `{}`", file_path.display()))?;
+    let is_gz = n >= 2 && prefix[..2] == [0x1F, 0x8B];
+    if !is_gz && n > 0 && file_path.extension() == Some(OsStr::new("gz")) {
+        bail!(
+            "input `{}` has .gz extension but is not a valid gzip stream",
+            file_path.display()
+        );
+    }
+
+    let eff_threads = threads.max(1);
+    if is_gz {
+        let has_fextra = n >= 4 && (prefix[3] & 0x04) != 0;
+        if meta.is_file() && has_fextra && is_mgzip_file(file).unwrap_or(false) {
+            if let Ok(builder) = ParDecompressBuilder::<Mgzip>::new().num_threads(eff_threads) {
+                if let Ok(raw_fp) = File::open(file_path) {
+                    let mut mgz_probe =
+                        builder.from_reader(BufReader::with_capacity(BUFFER_SIZE, raw_fp));
+                    const PROBE: usize = 64 * 1024;
+                    let mut head = Vec::with_capacity(PROBE);
+                    if (&mut mgz_probe)
+                        .take(PROBE as u64)
+                        .read_to_end(&mut head)
+                        .is_ok()
+                    {
+                        let reader = PrependThenReader {
+                            head: Cursor::new(head),
+                            tail: mgz_probe,
+                        };
+                        return Ok(Box::new(BufReader::with_capacity(
+                            STREAM_BUFFER_SIZE,
+                            reader,
+                        )));
+                    }
+                }
+            }
+        }
+
+        if meta.is_file() {
+            if let Some(executable) = select_rapidgzip(file_path, eff_threads) {
+                if let Ok(reader) = rapidgzip_reader(&executable, file_path, eff_threads) {
+                    return Ok(reader);
+                }
+            }
+        }
+
+        let chained = PrependThenReader {
+            head: Cursor::new(prefix[..n].to_vec()),
+            tail: fp,
+        };
+        return Ok(Box::new(BufReader::with_capacity(
+            STREAM_BUFFER_SIZE,
+            read::MultiGzDecoder::new(chained),
+        )));
+    }
+
+    let chained = PrependThenReader {
+        head: Cursor::new(prefix[..n].to_vec()),
+        tail: fp,
+    };
+    Ok(Box::new(BufReader::with_capacity(
+        STREAM_BUFFER_SIZE,
+        chained,
+    )))
+}
+
 pub fn parse_output(path: Option<PathBuf>) -> anyResult<Box<dyn Write + Send + 'static>> {
     let op: Box<dyn Write + Send + 'static> = match path {
         Some(path) => {
@@ -602,10 +717,24 @@ pub fn common_writer(file: &str) -> Box<dyn Write + Send + 'static> {
 }
 
 pub fn which(program: &str) -> Option<PathBuf> {
-    let paths = std::env::var("PATH").unwrap();
-    for path in paths.split(":") {
-        let path = Path::new(path).join(program);
-        if path.exists() {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let path = dir.join(program);
+        if path.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if std::fs::metadata(&path)
+                    .map(|m| (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(path);
+                }
+            }
+            #[cfg(not(unix))]
             return Some(path);
         }
     }

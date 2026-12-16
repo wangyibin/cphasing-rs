@@ -189,6 +189,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "mergeclm",
             "splitclm",
             "gfa",
+            "topo-engine",
             "optimize",
             "phase-reads",
         ],
@@ -205,6 +206,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "count_re",
             "cutsite",
             "chromsizes",
+            "agp2fasta",
             "modfa",
             "simulator",
         ],
@@ -304,6 +306,7 @@ pub fn cli() -> Command {
         .arg_required_else_help(true)
         .allow_external_subcommands(true)
         .subcommand(crate::align::cli::cli())
+        .subcommand(crate::topo_engine::cli::cli())
         .subcommand(
             Command::new("aligner")
                 .hide(true)
@@ -908,6 +911,34 @@ pub fn cli() -> Command {
                                 .value_parser(value_parser!(usize))
                                 .default_value("8")
                                 .help("parallel sort and CLM block workers")
+                        )
+                        .arg_required_else_help(true)
+                )
+                .subcommand(
+                    Command::new("strip-seq")
+                        .about("Stream-strip S-line sequences from a GFA (.gfa/.gfa.gz) while preserving LN:i and tags.")
+                        .arg(arg!(<GFA> "input GFA file (plain, gzip, or '-' for stdin)"))
+                        .arg(
+                            Arg::new("OUTPUT")
+                                .long("output")
+                                .short('o')
+                                .value_parser(value_parser!(String))
+                                .default_value("-")
+                                .help("output noseq GFA file ('-' for stdout)")
+                        )
+                        .arg(
+                            Arg::new("TOPOLOGY_ONLY")
+                                .long("topology-only")
+                                .action(clap::ArgAction::SetTrue)
+                                .help("emit only H, S, and L topology records (drop A/P/C/comment/blank lines)")
+                        )
+                        .arg(
+                            Arg::new("THREADS")
+                                .long("threads")
+                                .short('t')
+                                .value_parser(value_parser!(usize))
+                                .default_value("4")
+                                .help("parallel decompression threads for gzipped GFA inputs")
                         )
                         .arg_required_else_help(true)
                 )
@@ -2975,6 +3006,28 @@ pub fn cli() -> Command {
                         .help("output file, default is stdout"))
                 .arg_required_else_help(true),
 
+        )
+        .subcommand(
+            Command::new("agp2fasta")
+                .display_order(90)
+                .about("build chromosome-level FASTA from AGP and draft FASTA")
+                .arg(arg!(<AGP> "AGP file"))
+                .arg(arg!(<FASTA> "draft FASTA file"))
+                .arg(
+                    Arg::new("OUTPUT")
+                        .long("output")
+                        .short('o')
+                        .value_parser(value_parser!(String))
+                        .default_value("-")
+                        .help("output FASTA file, default is stdout"),
+                )
+                .arg(
+                    Arg::new("SKIP_GAP")
+                        .long("skip-gap")
+                        .action(ArgAction::SetTrue)
+                        .help("skip N/U gap lines in AGP"),
+                )
+                .arg_required_else_help(true),
         )
         .subcommand(
             Command::new("prunepairs")

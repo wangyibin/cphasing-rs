@@ -22,7 +22,7 @@ use crate::clm::{
     CLMB_DEFAULT_BLOCK_SIZE, ClmbReader, ClmbRecord, ClmbWriter, EncodedClmbBlock, encode_endpoint,
     is_clmb_file,
 };
-use crate::core::{common_reader, parse_output};
+use crate::core::{common_reader, open_buf_reader, parse_output};
 
 const IO_BUFFER_SIZE: usize = 256 * 1024;
 const CONTACT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
@@ -2028,6 +2028,318 @@ pub fn contract_gfa_inputs(
     } else {
         remap_contacts(&mapping, contacts_input, contacts_output, threads, threads)?;
     }
+    Ok(())
+}
+
+fn write_stripped_s_line<W: Write>(
+    writer: &mut W,
+    name: &[u8],
+    seq_len: u64,
+    is_star: bool,
+    tags: &[u8],
+) -> io::Result<()> {
+    writer.write_all(b"S\t")?;
+    writer.write_all(name)?;
+    writer.write_all(b"\t*")?;
+    let has_ln = !tags.is_empty()
+        && tags
+            .split(|&b| b == b'\t')
+            .any(|tag| tag.starts_with(b"LN:i:"));
+    if !has_ln && !is_star {
+        let mut len_buf = itoa::Buffer::new();
+        writer.write_all(b"\tLN:i:")?;
+        writer.write_all(len_buf.format(seq_len).as_bytes())?;
+    }
+    if !tags.is_empty() {
+        writer.write_all(b"\t")?;
+        writer.write_all(tags)?;
+    }
+    writer.write_all(b"\n")
+}
+
+fn strip_gfa_sequences_stream<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    topology_only: bool,
+) -> Result<()> {
+    enum State {
+        LineStart,
+        ConsumeOptionalLf,
+        AfterTag(u8),
+        CopyUntilNewline,
+        SkipUntilNewline,
+        SName,
+        SSeq {
+            seq_len: u64,
+            first_byte: Option<u8>,
+        },
+        STags {
+            seq_len: u64,
+            is_star: bool,
+        },
+    }
+
+    let mut state = State::LineStart;
+    let mut s_name: Vec<u8> = Vec::with_capacity(64);
+    let mut s_tags: Vec<u8> = Vec::with_capacity(128);
+
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if buf.is_empty() {
+            break;
+        }
+
+        match state {
+            State::ConsumeOptionalLf => {
+                let consume = usize::from(buf[0] == b'\n');
+                if consume > 0 {
+                    reader.consume(consume);
+                }
+                state = State::LineStart;
+            }
+            State::LineStart => {
+                let b = buf[0];
+                if !topology_only {
+                    if b == b'S' {
+                        reader.consume(1);
+                        state = State::AfterTag(b'S');
+                    } else {
+                        state = State::CopyUntilNewline;
+                    }
+                } else if b == b'S' || b == b'L' || b == b'H' {
+                    reader.consume(1);
+                    state = State::AfterTag(b);
+                } else if b == b'\n' {
+                    reader.consume(1);
+                } else {
+                    state = State::SkipUntilNewline;
+                }
+            }
+            State::AfterTag(tag) => {
+                let b = buf[0];
+                if tag == b'S' {
+                    if b == b'\t' {
+                        reader.consume(1);
+                        s_name.clear();
+                        state = State::SName;
+                    } else if !topology_only {
+                        writer.write_all(&[b'S'])?;
+                        state = State::CopyUntilNewline;
+                    } else if b == b'\n' {
+                        reader.consume(1);
+                        state = State::LineStart;
+                    } else {
+                        state = State::SkipUntilNewline;
+                    }
+                } else if tag == b'L' {
+                    if b == b'\t' {
+                        reader.consume(1);
+                        writer.write_all(b"L\t")?;
+                        state = State::CopyUntilNewline;
+                    } else if b == b'\n' {
+                        reader.consume(1);
+                        state = State::LineStart;
+                    } else {
+                        state = State::SkipUntilNewline;
+                    }
+                } else {
+                    // tag == b'H' (topology_only == true)
+                    if b == b'\t' {
+                        reader.consume(1);
+                        writer.write_all(b"H\t")?;
+                        state = State::CopyUntilNewline;
+                    } else if b == b'\n' {
+                        reader.consume(1);
+                        writer.write_all(b"H\n")?;
+                        state = State::LineStart;
+                    } else if b == b'\r' {
+                        reader.consume(1);
+                        writer.write_all(b"H\n")?;
+                        state = State::ConsumeOptionalLf;
+                    } else {
+                        state = State::SkipUntilNewline;
+                    }
+                }
+            }
+            State::CopyUntilNewline => {
+                if let Some(idx) = memchr::memchr(b'\n', buf) {
+                    writer.write_all(&buf[..=idx])?;
+                    reader.consume(idx + 1);
+                    state = State::LineStart;
+                } else {
+                    writer.write_all(buf)?;
+                    let n = buf.len();
+                    reader.consume(n);
+                }
+            }
+            State::SkipUntilNewline => {
+                if let Some(idx) = memchr::memchr(b'\n', buf) {
+                    reader.consume(idx + 1);
+                    state = State::LineStart;
+                } else {
+                    let n = buf.len();
+                    reader.consume(n);
+                }
+            }
+            State::SName => {
+                if let Some(idx) = memchr::memchr3(b'\t', b'\r', b'\n', buf) {
+                    s_name.extend_from_slice(&buf[..idx]);
+                    let delim = buf[idx];
+                    if delim == b'\t' {
+                        reader.consume(idx + 1);
+                        state = State::SSeq {
+                            seq_len: 0,
+                            first_byte: None,
+                        };
+                    } else if !topology_only {
+                        writer.write_all(b"S\t")?;
+                        writer.write_all(&s_name)?;
+                        reader.consume(idx);
+                        state = State::CopyUntilNewline;
+                    } else {
+                        reader.consume(idx + 1);
+                        state = if delim == b'\r' {
+                            State::ConsumeOptionalLf
+                        } else {
+                            State::LineStart
+                        };
+                    }
+                } else {
+                    s_name.extend_from_slice(buf);
+                    let n = buf.len();
+                    reader.consume(n);
+                }
+            }
+            State::SSeq {
+                mut seq_len,
+                mut first_byte,
+            } => {
+                if let Some(idx) = memchr::memchr3(b'\t', b'\r', b'\n', buf) {
+                    if idx > 0 && first_byte.is_none() {
+                        first_byte = Some(buf[0]);
+                    }
+                    seq_len += idx as u64;
+                    let is_star = seq_len == 1 && first_byte == Some(b'*');
+                    let delim = buf[idx];
+                    reader.consume(idx + 1);
+                    if delim == b'\t' {
+                        s_tags.clear();
+                        state = State::STags { seq_len, is_star };
+                    } else {
+                        write_stripped_s_line(writer, &s_name, seq_len, is_star, &[])?;
+                        state = if delim == b'\r' {
+                            State::ConsumeOptionalLf
+                        } else {
+                            State::LineStart
+                        };
+                    }
+                } else {
+                    if first_byte.is_none() {
+                        first_byte = Some(buf[0]);
+                    }
+                    seq_len += buf.len() as u64;
+                    let n = buf.len();
+                    reader.consume(n);
+                    state = State::SSeq {
+                        seq_len,
+                        first_byte,
+                    };
+                }
+            }
+            State::STags { seq_len, is_star } => {
+                if let Some(idx) = memchr::memchr(b'\n', buf) {
+                    s_tags.extend_from_slice(&buf[..idx]);
+                    reader.consume(idx + 1);
+                    let tags = s_tags.strip_suffix(b"\r").unwrap_or(&s_tags);
+                    write_stripped_s_line(writer, &s_name, seq_len, is_star, tags)?;
+                    state = State::LineStart;
+                } else {
+                    s_tags.extend_from_slice(buf);
+                    let n = buf.len();
+                    reader.consume(n);
+                }
+            }
+        }
+    }
+
+    match state {
+        State::LineStart | State::ConsumeOptionalLf | State::SkipUntilNewline => {}
+        State::AfterTag(tag) => {
+            if !topology_only {
+                writer.write_all(&[tag])?;
+            } else if tag == b'H' {
+                writer.write_all(b"H\n")?;
+            }
+        }
+        State::CopyUntilNewline => {
+            if topology_only {
+                writer.write_all(b"\n")?;
+            }
+        }
+        State::SName => {
+            if !topology_only {
+                writer.write_all(b"S\t")?;
+                writer.write_all(&s_name)?;
+            }
+        }
+        State::SSeq {
+            seq_len,
+            first_byte,
+        } => {
+            let is_star = seq_len == 1 && first_byte == Some(b'*');
+            write_stripped_s_line(writer, &s_name, seq_len, is_star, &[])?;
+        }
+        State::STags { seq_len, is_star } => {
+            let tags = s_tags.strip_suffix(b"\r").unwrap_or(&s_tags);
+            write_stripped_s_line(writer, &s_name, seq_len, is_star, tags)?;
+        }
+    }
+
+    writer.flush()?;
+    Ok(())
+}
+
+pub fn strip_gfa_sequences(
+    input: &str,
+    output: &str,
+    topology_only: bool,
+    threads: usize,
+) -> Result<()> {
+    if input != "-" && output != "-" {
+        if let (Ok(in_canon), Ok(out_canon)) = (
+            std::fs::canonicalize(input),
+            std::fs::canonicalize(output),
+        ) {
+            if in_canon == out_canon {
+                bail!("input and output GFA paths refer to the same file: {output}");
+            }
+        }
+    }
+
+    let mut reader = open_buf_reader(input, threads)?;
+
+    if output == "-" {
+        let stdout = io::stdout();
+        let mut writer = BufWriter::with_capacity(1024 * 1024, stdout.lock());
+        match strip_gfa_sequences_stream(&mut reader, &mut writer, topology_only) {
+            Ok(()) => {}
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => {}
+            Err(err) => return Err(err),
+        }
+    } else {
+        let out_file = File::create(output)
+            .with_context(|| format!("failed to create output GFA `{output}`"))?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
+        strip_gfa_sequences_stream(&mut reader, &mut writer, topology_only)?;
+    }
+
     Ok(())
 }
 

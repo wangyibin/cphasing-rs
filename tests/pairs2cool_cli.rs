@@ -295,3 +295,87 @@ fn cn_rejects_invalid_dictionaries_and_text_input() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("requires a pairs PQS"));
     assert!(!output.exists());
 }
+
+#[test]
+fn concat_pqs_matches_concat2pairs_and_respects_mapq_and_max_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let concat_dir = temp.path().join("input.concat.pqs");
+    fs::create_dir_all(concat_dir.join("q0")).unwrap();
+    fs::create_dir_all(concat_dir.join("q1")).unwrap();
+    fs::write(
+        concat_dir.join("_metadata"),
+        "{'is_pqs': True, 'format': 'concat', 'is_with_mapq': True}",
+    )
+    .unwrap();
+    let contigsizes = concat_dir.join("_contigsizes");
+    fs::write(&contigsizes, "b\t40000\na\t40000\n").unwrap();
+
+    // Read 1 (order 3): (a, 1000..2000 mq=60), (a, 21000..22000 mq=60), (b, 5000..6000 mq=0)
+    // Read 2 (order 2): (a, 25000..26000 mq=10), (b, 25000..26000 mq=20)
+    // Read 3 (order 4): 2 high-MAPQ + 2 MAPQ=0 fragments (q0 order=4 >= max_order=4, q1 order=2 < 4)
+    // Must be excluded by --max-order 4 identically to concat2pairs -> pairs2cool!
+    let mut frame_q0 = df!(
+        "read_idx" => [1u64, 1, 1, 2, 2, 3, 3, 3, 3],
+        "read_start" => [0u32, 100, 200, 0, 100, 0, 100, 200, 300],
+        "chrom" => ["a", "a", "b", "a", "b", "a", "a", "b", "b"],
+        "start" => [1000u32, 21000, 5000, 25000, 25000, 100, 20100, 100, 20100],
+        "end" => [2000u32, 22000, 6000, 26000, 26000, 500, 20500, 500, 20500],
+        "strand" => ["+", "+", "+", "+", "+", "+", "+", "+", "+"],
+        "mapping_quality" => [60u8, 60, 0, 10, 20, 60, 60, 0, 0],
+    )
+    .unwrap();
+    let mq_mask = frame_q0.column("mapping_quality").unwrap().u8().unwrap().gt_eq(1);
+    let mut frame_q1 = frame_q0.filter(&mq_mask).unwrap();
+    ParquetWriter::new(fs::File::create(concat_dir.join("q0/0.parquet")).unwrap())
+        .finish(&mut frame_q0)
+        .unwrap();
+    ParquetWriter::new(fs::File::create(concat_dir.join("q1/0.parquet")).unwrap())
+        .finish(&mut frame_q1)
+        .unwrap();
+    fs::write(
+        concat_dir.join("_metadata_counts"),
+        format!("q0_records {}\nq1_records {}\n", frame_q0.height(), frame_q1.height()),
+    )
+    .unwrap();
+
+    // Reference: concat2pairs -> pairs2cool
+    let pairs_dir = temp.path().join("ref.pairs.pqs");
+    let c2p = Command::new(env!("CARGO_BIN_EXE_cphasing-rs"))
+        .args(["concat2pairs", concat_dir.to_str().unwrap(), contigsizes.to_str().unwrap()])
+        .args(["-o", pairs_dir.to_str().unwrap(), "-q", "0", "-t", "2"])
+        .output()
+        .unwrap();
+    assert!(c2p.status.success(), "{}", String::from_utf8_lossy(&c2p.stderr));
+
+    for (tag, args) in [("q1", &["-q", "1"][..]), ("q0", &["-q", "0"][..])] {
+        let ref_cool = temp.path().join(format!("ref_{tag}.cool"));
+        let direct_cool = temp.path().join(format!("direct_{tag}.cool"));
+        let r1 = convert(&pairs_dir, &ref_cool, args);
+        assert!(r1.status.success(), "{}", String::from_utf8_lossy(&r1.stderr));
+        let r2 = convert(&concat_dir, &direct_cool, args);
+        assert!(r2.status.success(), "{}", String::from_utf8_lossy(&r2.stderr));
+
+        let f_ref = hdf5::File::open(&ref_cool).unwrap();
+        let f_dir = hdf5::File::open(&direct_cool).unwrap();
+        for ds in ["pixels/bin1_id", "pixels/bin2_id", "pixels/count"] {
+            assert_eq!(
+                f_ref.dataset(ds).unwrap().read_raw::<i64>().unwrap(),
+                f_dir.dataset(ds).unwrap().read_raw::<i64>().unwrap(),
+                "dataset {ds} mismatch for {tag}"
+            );
+        }
+        assert_eq!(
+            f_ref.attr("sum").unwrap().read_scalar::<i64>().unwrap(),
+            f_dir.attr("sum").unwrap().read_scalar::<i64>().unwrap(),
+            "sum mismatch for {tag}"
+        );
+    }
+
+    // --max-order 4 excludes Read 3 (q0 order 4 even though q1 order is 2),
+    // leaving Read 1 (a0-a1) + Read 2 (a1-b1) at q>=1.
+    // Sorted contigs: a=[0,1], b=[2,3] -> pixels (0,1):1 and (1,3):1.
+    let capped_cool = temp.path().join("capped.cool");
+    let r_cap = convert(&concat_dir, &capped_cool, &["-q", "1", "--max-order", "4"]);
+    assert!(r_cap.status.success(), "{}", String::from_utf8_lossy(&r_cap.stderr));
+    check_pixels(&capped_cool, [&[0, 1], &[1, 3], &[1, 1]]);
+}

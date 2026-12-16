@@ -37,7 +37,7 @@ fn bin_size(value: &str) -> Result<u64, String> {
 
 #[derive(Args)]
 pub struct CoolOptions {
-    /// Pairs PQS directory (CPhasing binning) or 1-based .pairs[.gz] text.
+    /// Pairs or concat PQS directory (CPhasing binning) or 1-based .pairs[.gz] text.
     input: PathBuf,
     /// Output .cool file. Atomically replaces an existing file on success.
     #[arg(short, long)]
@@ -66,6 +66,9 @@ pub struct CoolOptions {
     /// Maximum accepted contacts buffered per initial sort chunk.
     #[arg(long, default_value_t = 1_000_000)]
     chunk_size: usize,
+    /// Maximum concatemer order (exclusive) when converting concat PQS input.
+    #[arg(long, default_value_t = 50)]
+    max_order: usize,
 }
 const BATCH_ROWS: usize = 65_536;
 
@@ -162,6 +165,23 @@ struct Statistics {
     contacts: u64,
 }
 
+fn collect_partition_shards(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry.with_context(|| format!("read PQS partition {}", dir.display()))?;
+        let path = entry.path();
+        if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("parquet" | "pq")
+        ) && path.is_file()
+        {
+            files.push(entry.into_path());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
 fn load_pqs(
     source: &Path,
     refs: &mut References,
@@ -171,10 +191,14 @@ fn load_pqs(
 ) -> Result<Option<cn::CopyLayout>> {
     let metadata = fs::read_to_string(source.join("_metadata")).context("read PQS _metadata")?;
     let pairs_format = regex::Regex::new(r#"['"]format['"]\s*:\s*['"]pairs['"]"#)?;
-    ensure!(
-        pairs_format.is_match(&metadata),
-        "expected a pairs PQS archive"
-    );
+    let concat_format = regex::Regex::new(r#"['"]format['"]\s*:\s*['"](?:concat|porec)['"]"#)?;
+    let is_concat = if pairs_format.is_match(&metadata) {
+        false
+    } else if concat_format.is_match(&metadata) {
+        true
+    } else {
+        bail!("expected a pairs or concat PQS archive");
+    };
     // Python binnify sorts by chromosome name before assigning global bin IDs.
     let mut sizes = BTreeMap::new();
     for line in BufReader::new(
@@ -200,21 +224,14 @@ fn load_pqs(
     } else {
         None
     };
-    // q0 is the complete partition. Apply the requested MAPQ once.
-    let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(source.join("q0")) {
-        let entry = entry.context("read PQS q0 partition")?;
-        let path = entry.path();
-        if matches!(
-            path.extension().and_then(|s| s.to_str()),
-            Some("parquet" | "pq")
-        ) && path.is_file()
-        {
-            files.push(entry.into_path());
-        }
+    // q0 is the complete partition. Always evaluate full concatemer order (for concat PQS)
+    // and apply the requested MAPQ threshold once, matching `concat2pairs -> pairs2cool`.
+    let files = collect_partition_shards(&source.join("q0"))?;
+    if !is_concat {
+        pqs::load(files.into_iter(), refs, options, stats, sorter)?;
+    } else {
+        pqs::load_concat(files.into_iter(), refs, options, stats, sorter)?;
     }
-    files.sort_unstable();
-    pqs::load(files.into_iter(), refs, options, stats, sorter)?;
     Ok(copies)
 }
 

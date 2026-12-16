@@ -365,3 +365,358 @@ pub(super) fn load(
         Ok(())
     })
 }
+
+struct ConcatJob {
+    path: PathBuf,
+    reader: ParquetReader<File>,
+    mq_col: Option<&'static str>,
+}
+
+fn concat_jobs(
+    files: impl Iterator<Item = PathBuf>,
+    min_mapq: u8,
+    mut submit: impl FnMut(ConcatJob) -> Result<()>,
+) -> Result<()> {
+    for path in files {
+        let mut probe = ParquetReader::new(File::open(&path)?);
+        let schema = probe.schema()?;
+        let mq_col = if min_mapq > 0 {
+            if schema.get("mapping_quality").is_some() {
+                Some("mapping_quality")
+            } else if schema.get("mapq").is_some() {
+                Some("mapq")
+            } else {
+                bail!(
+                    "{}: --min-mapq requires a mapping_quality or mapq column",
+                    path.display()
+                );
+            }
+        } else {
+            None
+        };
+        let mut columns = vec![
+            "read_idx".to_string(),
+            "chrom".to_string(),
+            "start".to_string(),
+            "end".to_string(),
+        ];
+        if let Some(m) = mq_col {
+            columns.push(m.to_string());
+        }
+        // Read each concat shard as a whole job so reads are never split across row groups.
+        let reader = ParquetReader::new(File::open(&path)?)
+            .with_columns(Some(columns))
+            .read_parallel(ParallelStrategy::None)
+            .set_rechunk(true);
+        submit(ConcatJob {
+            path,
+            reader,
+            mq_col,
+        })?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn flush_concat_bins(
+    hits: &mut Vec<(i64, u8)>,
+    accepted: &mut Vec<i64>,
+    options: &CoolOptions,
+    stats: &mut Statistics,
+    rows: &mut Vec<sort::Pixel>,
+    emit: &mut impl FnMut(Vec<sort::Pixel>) -> Result<()>,
+) -> Result<()> {
+    let order = hits.len();
+    if order >= 2 && order < options.max_order {
+        let total_pairs = (order * (order - 1) / 2) as u64;
+        accepted.clear();
+        for &(bin, mq) in hits.iter() {
+            if mq >= options.min_mapq {
+                accepted.push(bin);
+            }
+        }
+        let k = accepted.len();
+        let emitted = (k * k.saturating_sub(1) / 2) as u64;
+        stats.input_records += total_pairs;
+        stats.skipped_mapq += total_pairs - emitted;
+        stats.contacts += emitted;
+        for i in 0..k {
+            let b1 = accepted[i];
+            for j in (i + 1)..k {
+                let b2 = accepted[j];
+                rows.push(sort::Pixel {
+                    bin1: b1.min(b2),
+                    bin2: b1.max(b2),
+                    count: 1,
+                });
+                if rows.len() == BATCH_ROWS {
+                    emit(std::mem::take(rows))?;
+                }
+            }
+        }
+    }
+    hits.clear();
+    Ok(())
+}
+
+fn is_numeric_ridx_grouped(ridx: &NumberView<'_>, nrows: usize) -> Result<bool> {
+    let mut seen = std::collections::HashSet::with_capacity(nrows / 3 + 16);
+    let mut prev = u64::MAX;
+    for i in 0..nrows {
+        let rv = ridx.at(i)?;
+        if i == 0 || rv != prev {
+            if !seen.insert(rv) {
+                return Ok(false);
+            }
+            prev = rv;
+        }
+    }
+    Ok(true)
+}
+
+fn process_concat(
+    job: ConcatJob,
+    refs: &References,
+    options: &CoolOptions,
+    mut emit: impl FnMut(Vec<sort::Pixel>) -> Result<()>,
+) -> Result<Statistics> {
+    (|| -> Result<Statistics> {
+        let frame = job.reader.finish()?;
+        let nrows = frame.height();
+        if nrows == 0 {
+            return Ok(Statistics::default());
+        }
+        let chrom = Codes::new(frame.column("chrom")?, |value| {
+            refs.ids
+                .get(value)
+                .copied()
+                .context("unknown contig in concat shard")
+        })?;
+        let start = Numbers::new(frame.column("start")?)?;
+        let end = Numbers::new(frame.column("end")?)?;
+        let quality = job
+            .mq_col
+            .map(|name| Numbers::new(frame.column(name)?))
+            .transpose()?;
+
+        let chrom_v = CodeView::new(&chrom);
+        let start_v = NumberView::new(&start);
+        let end_v = NumberView::new(&end);
+        let quality_v = quality.as_ref().map(NumberView::new);
+
+        let mut stats = Statistics::default();
+        let mut rows = Vec::with_capacity(BATCH_ROWS);
+        let mut accepted = Vec::with_capacity(64);
+
+        let ridx_col = frame.column("read_idx")?;
+        let ridx_is_num = matches!(
+            ridx_col.dtype(),
+            DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
+        );
+
+        if ridx_is_num {
+            let ridx_num = Numbers::new(ridx_col)?;
+            let ridx_v = NumberView::new(&ridx_num);
+            if is_numeric_ridx_grouped(&ridx_v, nrows)? {
+                let mut cur_rid = u64::MAX;
+                let mut cur_hits: Vec<(i64, u8)> = Vec::with_capacity(64);
+                for i in 0..nrows {
+                    let rid = ridx_v.at(i)?;
+                    let c = chrom_v.at(i)?;
+                    let s = start_v.at(i)?;
+                    let e = end_v.at(i)?;
+                    let mq = match &quality_v {
+                        Some(q) => u8::try_from(q.at(i)?).context("MAPQ exceeds UInt8")?,
+                        None => 0,
+                    };
+                    let mid = s.min(e) + s.abs_diff(e) / 2;
+                    let bin = refs.pqs_bin(c, mid)?;
+                    if i > 0 && rid != cur_rid {
+                        flush_concat_bins(
+                            &mut cur_hits,
+                            &mut accepted,
+                            options,
+                            &mut stats,
+                            &mut rows,
+                            &mut emit,
+                        )?;
+                    }
+                    cur_rid = rid;
+                    cur_hits.push((bin, mq));
+                }
+                if !cur_hits.is_empty() {
+                    flush_concat_bins(
+                        &mut cur_hits,
+                        &mut accepted,
+                        options,
+                        &mut stats,
+                        &mut rows,
+                        &mut emit,
+                    )?;
+                }
+            } else {
+                let mut by_read: HashMap<u64, Vec<(i64, u8)>> = HashMap::new();
+                for i in 0..nrows {
+                    let rid = ridx_v.at(i)?;
+                    let c = chrom_v.at(i)?;
+                    let s = start_v.at(i)?;
+                    let e = end_v.at(i)?;
+                    let mq = match &quality_v {
+                        Some(q) => u8::try_from(q.at(i)?).context("MAPQ exceeds UInt8")?,
+                        None => 0,
+                    };
+                    let mid = s.min(e) + s.abs_diff(e) / 2;
+                    let bin = refs.pqs_bin(c, mid)?;
+                    by_read.entry(rid).or_default().push((bin, mq));
+                }
+                for (_, mut hits) in by_read {
+                    flush_concat_bins(
+                        &mut hits,
+                        &mut accepted,
+                        options,
+                        &mut stats,
+                        &mut rows,
+                        &mut emit,
+                    )?;
+                }
+            }
+        } else {
+            let ridx_str_col = if matches!(ridx_col.dtype(), DataType::String) {
+                None
+            } else {
+                Some(ridx_col.cast(&DataType::String)?)
+            };
+            let ridx_ca = ridx_str_col.as_ref().unwrap_or(ridx_col).str()?;
+            let mut by_read: HashMap<String, Vec<(i64, u8)>> = HashMap::new();
+            for i in 0..nrows {
+                let rid = ridx_ca.get(i).context("null read_idx in concat shard")?;
+                let c = chrom_v.at(i)?;
+                let s = start_v.at(i)?;
+                let e = end_v.at(i)?;
+                let mq = match &quality_v {
+                    Some(q) => u8::try_from(q.at(i)?).context("MAPQ exceeds UInt8")?,
+                    None => 0,
+                };
+                let mid = s.min(e) + s.abs_diff(e) / 2;
+                let bin = refs.pqs_bin(c, mid)?;
+                by_read.entry(rid.to_string()).or_default().push((bin, mq));
+            }
+            for (_, mut hits) in by_read {
+                flush_concat_bins(
+                    &mut hits,
+                    &mut accepted,
+                    options,
+                    &mut stats,
+                    &mut rows,
+                    &mut emit,
+                )?;
+            }
+        }
+
+        if !rows.is_empty() {
+            emit(rows)?;
+        }
+        Ok(stats)
+    })()
+    .with_context(|| format!("concat PQS shard {}", job.path.display()))
+}
+
+pub(super) fn load_concat(
+    files: impl Iterator<Item = PathBuf> + Send,
+    refs: &References,
+    options: &CoolOptions,
+    stats: &mut Statistics,
+    sorter: &mut sort::Sorter,
+) -> Result<()> {
+    if options.threads == 1 {
+        return concat_jobs(files, options.min_mapq, |job| {
+            add_stats(
+                stats,
+                process_concat(job, refs, options, |rows| sorter.extend(rows))?,
+            );
+            Ok(())
+        });
+    }
+    enum Message {
+        Pixels(Vec<sort::Pixel>),
+        Stats(Statistics),
+        Error(anyhow::Error),
+    }
+    thread::scope(|scope| -> Result<()> {
+        let (send_job, receive_job) = mpsc::sync_channel::<ConcatJob>(options.threads);
+        let receive_job = Arc::new(Mutex::new(receive_job));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (send, receive) = mpsc::sync_channel(options.threads);
+        for index in 0..options.threads {
+            let (jobs, output, cancelled) = (
+                Arc::clone(&receive_job),
+                send.clone(),
+                Arc::clone(&cancelled),
+            );
+            thread::Builder::new()
+                .name(format!("cool-concat-{index}"))
+                .spawn_scoped(scope, move || {
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                            while !cancelled.load(Ordering::Relaxed) {
+                                let job = jobs
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("concat PQS job queue poisoned"))?
+                                    .recv();
+                                let Ok(job) = job else {
+                                    break;
+                                };
+                                let stats = process_concat(job, refs, options, |rows| {
+                                    output
+                                        .send(Message::Pixels(rows))
+                                        .context("Cooler conversion cancelled")
+                                })?;
+                                output
+                                    .send(Message::Stats(stats))
+                                    .context("Cooler conversion cancelled")?;
+                            }
+                            Ok(())
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("concat PQS decoder worker panicked"))
+                        });
+                    if let Err(error) = result {
+                        cancelled.store(true, Ordering::Relaxed);
+                        let _ = output.send(Message::Error(error));
+                    }
+                })
+                .context("cannot start concat PQS decoder worker")?;
+        }
+        drop(receive_job);
+        let output = send.clone();
+        thread::Builder::new()
+            .name("cool-concat-open".into())
+            .spawn_scoped(scope, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    concat_jobs(files, options.min_mapq, |job| {
+                        ensure!(
+                            !cancelled.load(Ordering::Relaxed),
+                            "Cooler conversion cancelled"
+                        );
+                        send_job.send(job).context("Cooler conversion cancelled")
+                    })
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("concat PQS opener worker panicked")));
+                if let Err(error) = result {
+                    if !cancelled.load(Ordering::Relaxed) {
+                        let _ = output.send(Message::Error(error));
+                    }
+                }
+            })
+            .context("cannot start concat PQS opener worker")?;
+        drop(send);
+        for message in receive {
+            match message {
+                Message::Pixels(rows) => sorter.extend(rows)?,
+                Message::Stats(part) => add_stats(stats, part),
+                Message::Error(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })
+}

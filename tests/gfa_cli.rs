@@ -405,3 +405,177 @@ fn query_contacts_preserves_order_zero_and_missing_values() {
     assert_eq!(unsupported.status.code(), Some(3));
     assert!(unsupported.stdout.is_empty());
 }
+
+#[test]
+fn gfa_strip_seq_handles_plain_gzip_topology_only_and_long_lines() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let long_seq = "ACGT".repeat(300_000); // 1.2 Mb > 1 MiB streaming buffer
+    let raw_gfa = format!(
+        "H\tVN:Z:1.0\r\n\
+         # comment line\n\
+         S\tu1\tACGTACGT\trd:i:28\tKC:i:224\r\n\
+         A\tu1\t0\t+\tread1\t0\t1000\n\
+         S\tu2\t{long_seq}\tLN:i:1200000\trd:i:32\n\
+         S\tu3\t*\tLN:i:500\trd:i:15\n\
+         S\tu4\t*\trd:i:12\n\
+         S\tu5\tA\n\
+         L\tu1\t+\tu2\t+\t100M\tL1:i:50\n\
+         P\tp1\tu1+,u2+\t*\n\
+         \n\
+         S\tu6\tTTGGCC"
+    );
+
+    let plain_in = dir.path().join("in.gfa");
+    let gz_in = dir.path().join("in.gfa.gz");
+    let out_full = dir.path().join("out.full.gfa");
+    let out_topo = dir.path().join("out.topo.gfa");
+    let out_gz_topo = dir.path().join("out.gz.topo.gfa");
+    fs::write(&plain_in, &raw_gfa).unwrap();
+
+    // Multi-member gzip to verify MultiGzDecoder/Mgzip handling too
+    let mid = raw_gfa.len() / 2;
+    let mut gz_bytes = Vec::new();
+    {
+        let mut enc1 = GzEncoder::new(&mut gz_bytes, Compression::fast());
+        enc1.write_all(&raw_gfa.as_bytes()[..mid]).unwrap();
+        enc1.finish().unwrap();
+    }
+    {
+        let mut enc2 = GzEncoder::new(&mut gz_bytes, Compression::fast());
+        enc2.write_all(&raw_gfa.as_bytes()[mid..]).unwrap();
+        enc2.finish().unwrap();
+    }
+    fs::write(&gz_in, gz_bytes).unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_cphasing-rs");
+
+    // 1. Plain input, default (preserve non-topology lines, strip S sequences only)
+    let r1 = Command::new(binary)
+        .args(["gfa", "strip-seq"])
+        .arg(&plain_in)
+        .args(["-o"])
+        .arg(&out_full)
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "{}", String::from_utf8_lossy(&r1.stderr));
+    let full_text = fs::read_to_string(&out_full).unwrap();
+    assert!(full_text.contains("# comment line\n"));
+    assert!(full_text.contains("A\tu1\t0\t+\tread1\t0\t1000\n"));
+    assert!(full_text.contains("P\tp1\tu1+,u2+\t*\n"));
+    assert!(full_text.contains("S\tu1\t*\tLN:i:8\trd:i:28\tKC:i:224\n"));
+    assert!(full_text.contains("S\tu2\t*\tLN:i:1200000\trd:i:32\n"));
+    assert!(full_text.contains("S\tu3\t*\tLN:i:500\trd:i:15\n"));
+    assert!(full_text.contains("S\tu4\t*\trd:i:12\n"));
+    assert!(full_text.contains("S\tu5\t*\tLN:i:1\n"));
+    assert!(full_text.contains("S\tu6\t*\tLN:i:6\n"));
+    assert!(!full_text.contains("ACGTACGT"));
+
+    // 2. Plain input with --topology-only
+    let r2 = Command::new(binary)
+        .args(["gfa", "strip-seq", "--topology-only"])
+        .arg(&plain_in)
+        .args(["-o"])
+        .arg(&out_topo)
+        .output()
+        .unwrap();
+    assert!(r2.status.success(), "{}", String::from_utf8_lossy(&r2.stderr));
+    let topo_text = fs::read_to_string(&out_topo).unwrap();
+    let expected_topo = "\
+H\tVN:Z:1.0\r\n\
+S\tu1\t*\tLN:i:8\trd:i:28\tKC:i:224\n\
+S\tu2\t*\tLN:i:1200000\trd:i:32\n\
+S\tu3\t*\tLN:i:500\trd:i:15\n\
+S\tu4\t*\trd:i:12\n\
+S\tu5\t*\tLN:i:1\n\
+L\tu1\t+\tu2\t+\t100M\tL1:i:50\n\
+S\tu6\t*\tLN:i:6\n";
+    assert_eq!(topo_text, expected_topo);
+
+    // 3. Multi-member gzip input with --topology-only must match plain byte-for-byte
+    let r3 = Command::new(binary)
+        .args(["gfa", "strip-seq", "--topology-only", "-t", "2"])
+        .arg(&gz_in)
+        .args(["-o"])
+        .arg(&out_gz_topo)
+        .output()
+        .unwrap();
+    assert!(r3.status.success(), "{}", String::from_utf8_lossy(&r3.stderr));
+    assert_eq!(fs::read_to_string(&out_gz_topo).unwrap(), expected_topo);
+}
+
+#[test]
+fn gfa_strip_seq_rejects_missing_input_and_same_file_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does_not_exist.gfa");
+    let out = dir.path().join("should_not_exist.gfa");
+    let binary = env!("CARGO_BIN_EXE_cphasing-rs");
+
+    let r1 = Command::new(binary)
+        .args(["gfa", "strip-seq"])
+        .arg(&missing)
+        .args(["-o"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!r1.status.success());
+    assert!(!out.exists(), "output file should not be created on missing input");
+
+    let existing = dir.path().join("same.gfa");
+    fs::write(&existing, "S\tu1\tACGT\n").unwrap();
+    let r2 = Command::new(binary)
+        .args(["gfa", "strip-seq"])
+        .arg(&existing)
+        .args(["-o"])
+        .arg(&existing)
+        .output()
+        .unwrap();
+    assert!(!r2.status.success());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "S\tu1\tACGT\n");
+
+    // Non-gzip bytes with .gz suffix must fail cleanly instead of silently returning empty topology
+    let bad_gz = dir.path().join("corrupt.gfa.gz");
+    fs::write(&bad_gz, "NOT_GZIP_HEADER\nS\tu1\tACGT\n").unwrap();
+    let r3 = Command::new(binary)
+        .args(["gfa", "strip-seq", "--topology-only"])
+        .arg(&bad_gz)
+        .args(["-o", "-"])
+        .output()
+        .unwrap();
+    assert!(!r3.status.success(), "corrupt .gz header must fail");
+}
+
+#[test]
+fn gfa_strip_seq_supports_plain_and_gzipped_stdin() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let raw = "H\tVN:Z:1.0\nS\tu1\tACGTAC\trd:i:25\nA\tu1\t0\t+\tr1\t0\t6\nL\tu1\t+\tu2\t+\t10M\n";
+    let expected = "H\tVN:Z:1.0\nS\tu1\t*\tLN:i:6\trd:i:25\nL\tu1\t+\tu2\t+\t10M\n";
+    let mut gz_bytes = Vec::new();
+    {
+        let mut enc = GzEncoder::new(&mut gz_bytes, Compression::fast());
+        enc.write_all(raw.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let binary = env!("CARGO_BIN_EXE_cphasing-rs");
+    for payload in [raw.as_bytes(), gz_bytes.as_slice()] {
+        let mut child = Command::new(binary)
+            .args(["gfa", "strip-seq", "--topology-only", "-", "-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+}
