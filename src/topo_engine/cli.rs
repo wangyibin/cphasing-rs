@@ -56,6 +56,8 @@ pub enum TopoEngineCommands {
         source_fasta: Option<PathBuf>,
         #[arg(long)]
         out_fasta: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        q1_only: bool,
         #[arg(short, long, default_value_t = 4)]
         threads: usize,
     },
@@ -274,6 +276,7 @@ mod tests {
                 fasta_plan: None,
                 source_fasta: None,
                 out_fasta: None,
+                q1_only: false,
                 threads: 4,
             }
         );

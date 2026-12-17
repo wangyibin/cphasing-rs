@@ -5,10 +5,82 @@ use polars::prelude::*;
 use rayon::prelude::*;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use twox_hash::XxHash64;
 use walkdir::WalkDir;
+
+fn open_parquet_mmap(path: &Path) -> Result<memmap2::Mmap> {
+    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mmap = unsafe { memmap2::Mmap::map(&f) }
+        .with_context(|| format!("cannot mmap {}", path.display()))?;
+    drop(f);
+    Ok(mmap)
+}
+
+fn run_shards_scoped_fold<T, I, F, M>(
+    shards: &[PathBuf],
+    threads: usize,
+    init: I,
+    process: F,
+    merge: M,
+) -> Result<T>
+where
+    T: Send,
+    I: Fn() -> T + Sync,
+    F: Fn(&mut T, &Path) -> Result<()> + Sync,
+    M: Fn(T, T) -> T + Sync,
+{
+    if shards.is_empty() {
+        return Ok(init());
+    }
+    let n_workers = threads.max(1).min(shards.len());
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let locals: Mutex<Vec<T>> = Mutex::new(Vec::with_capacity(n_workers));
+
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                let mut acc = init();
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= shards.len() {
+                        break;
+                    }
+                    if let Err(e) = process(&mut acc, &shards[i]) {
+                        aborted.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+                if !aborted.load(Ordering::Relaxed) {
+                    locals.lock().unwrap().push(acc);
+                }
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut iter = locals.into_inner().unwrap().into_iter();
+    let Some(mut out) = iter.next() else {
+        return Ok(init());
+    };
+    for part in iter {
+        out = merge(out, part);
+    }
+    Ok(out)
+}
 
 const SPLIT_SEED: u64 = 0x5443_4f52_455f_3031;
 
@@ -565,8 +637,8 @@ fn process_pairs_shard_into(
     end_window: u64,
     decay_scale: f64,
 ) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut reader = ParquetReader::new(file);
+    let mmap = open_parquet_mmap(path)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     let has_read_idx = schema.contains("read_idx");
     let has_mapq = schema.contains("mapq");
@@ -908,8 +980,8 @@ fn process_concat_shard_into(
     end_window: u64,
     decay_scale: f64,
 ) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut reader = ParquetReader::new(file);
+    let mmap = open_parquet_mmap(path)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     let mq_col = if schema.contains("mapping_quality") {
         Some("mapping_quality")
@@ -1302,37 +1374,26 @@ fn write_hyperedges_bin(
 
 pub fn run(cfg: EvidenceConfig) -> Result<()> {
     let table = load_meta(&cfg.meta_path)?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.threads)
-        .build()
-        .context("failed to build worker thread pool")?;
-
     let mut total = ShardAcc::new(table.nodes.len());
 
     if let Some(ref pqs_dir) = cfg.pairs_pqs {
         let shards = collect_pqs_shards(pqs_dir, cfg.min_mapq)?;
-        let merged = pool.install(|| {
-            shards
-                .par_iter()
-                .try_fold(
-                    || ShardAcc::new(table.nodes.len()),
-                    |mut acc, p| -> Result<ShardAcc> {
-                        process_pairs_shard_into(
-                            &mut acc,
-                            p,
-                            &table,
-                            cfg.min_mapq,
-                            cfg.end_window,
-                            cfg.decay_scale,
-                        )?;
-                        Ok(acc)
-                    },
+        let merged = run_shards_scoped_fold(
+            &shards,
+            cfg.threads,
+            || ShardAcc::new(table.nodes.len()),
+            |acc, p| {
+                process_pairs_shard_into(
+                    acc,
+                    p,
+                    &table,
+                    cfg.min_mapq,
+                    cfg.end_window,
+                    cfg.decay_scale,
                 )
-                .try_reduce(
-                    || ShardAcc::new(table.nodes.len()),
-                    |a, b| Ok(a.merge(b)),
-                )
-        })?;
+            },
+            |a, b| a.merge(b),
+        )?;
         total = total.merge(merged);
     }
 
@@ -1351,31 +1412,25 @@ pub fn run(cfg: EvidenceConfig) -> Result<()> {
     let emit_pairs_from_concat = cfg.pairs_pqs.is_none() && cfg.pairs_file.is_none();
     if let Some(ref concat_pqs) = cfg.concat_pqs {
         let shards = collect_pqs_shards(concat_pqs, cfg.min_mapq)?;
-        let merged = pool.install(|| {
-            shards
-                .par_iter()
-                .try_fold(
-                    || ShardAcc::new(table.nodes.len()),
-                    |mut acc, p| -> Result<ShardAcc> {
-                        process_concat_shard_into(
-                            &mut acc,
-                            p,
-                            &table,
-                            cfg.min_mapq,
-                            cfg.max_order,
-                            keep_he,
-                            emit_pairs_from_concat,
-                            cfg.end_window,
-                            cfg.decay_scale,
-                        )?;
-                        Ok(acc)
-                    },
+        let merged = run_shards_scoped_fold(
+            &shards,
+            cfg.threads,
+            || ShardAcc::new(table.nodes.len()),
+            |acc, p| {
+                process_concat_shard_into(
+                    acc,
+                    p,
+                    &table,
+                    cfg.min_mapq,
+                    cfg.max_order,
+                    keep_he,
+                    emit_pairs_from_concat,
+                    cfg.end_window,
+                    cfg.decay_scale,
                 )
-                .try_reduce(
-                    || ShardAcc::new(table.nodes.len()),
-                    |a, b| Ok(a.merge(b)),
-                )
-        })?;
+            },
+            |a, b| a.merge(b),
+        )?;
         total = total.merge(merged);
     }
 
@@ -1429,6 +1484,10 @@ pub fn run(cfg: EvidenceConfig) -> Result<()> {
     }
 
     // Compute genome-wide exposure-normalized top-2 partners per (segment, end) in parallel
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.threads)
+        .build()
+        .context("failed to build worker thread pool")?;
     let n_nodes = table.nodes.len();
     let pseudo = 10.0_f64;
     let tops: Vec<([Top2; 2], [Top2; 2])> = pool.install(|| {

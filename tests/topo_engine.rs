@@ -87,6 +87,7 @@ fn topo_engine_cli_parses_all_nine_subcommands() {
             "map.tsv",
             "--block-sizes",
             "sizes.tsv",
+            "--q1-only",
             "-t",
             "4",
         ]),
@@ -101,6 +102,7 @@ fn topo_engine_cli_parses_all_nine_subcommands() {
             fasta_plan: None,
             source_fasta: None,
             out_fasta: None,
+            q1_only: true,
             threads: 4,
         }
     );
@@ -253,6 +255,7 @@ fn topo_engine_dispatch_rejects_unpaired_contract_batch_args() {
         fasta_plan: None,
         source_fasta: None,
         out_fasta: None,
+        q1_only: false,
         threads: 1,
     })
     .unwrap_err();
@@ -269,6 +272,7 @@ fn topo_engine_dispatch_rejects_unpaired_contract_batch_args() {
         fasta_plan: None,
         source_fasta: None,
         out_fasta: None,
+        q1_only: false,
         threads: 1,
     })
     .unwrap_err();
@@ -285,6 +289,7 @@ fn topo_engine_dispatch_rejects_unpaired_contract_batch_args() {
         fasta_plan: Some(PathBuf::from("plan.tsv")),
         source_fasta: Some(PathBuf::from("src.fa")),
         out_fasta: None,
+        q1_only: false,
         threads: 1,
     })
     .unwrap_err();

@@ -1,13 +1,22 @@
 use anyhow::{Context, Result};
 use hashbrown::{HashMap, HashSet};
 use polars::prelude::*;
-use rayon::prelude::*;
 use std::fs::File;
 use std::hash::Hasher;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use twox_hash::XxHash64;
 use walkdir::WalkDir;
+
+fn open_parquet_mmap(path: &Path) -> Result<memmap2::Mmap> {
+    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mmap = unsafe { memmap2::Mmap::map(&f) }
+        .with_context(|| format!("cannot mmap {}", path.display()))?;
+    drop(f);
+    Ok(mmap)
+}
 
 #[inline]
 fn hash_is_held(read_id: &str) -> bool {
@@ -265,8 +274,8 @@ fn scan_shard_into(
     // Phase 1: read only compact dictionary-encoded chrom1 & chrom2 columns (plus mapq if present)
     // to locate matching row indices. Avoids reading/decompressing variable-length `read_idx`
     // and positions entirely on zero-hit shards.
-    let f1 = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader1 = ParquetReader::new(f1);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader1 = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader1.schema()?.clone();
     if !schema.contains("chrom1")
         || !schema.contains("pos1")
@@ -345,13 +354,12 @@ fn scan_shard_into(
         return Ok(());
     }
 
-    // Phase 2: read pos1, pos2, and read_idx only for shards with >=1 hit
-    let f2 = File::open(shard)?;
+    // Phase 2: read pos1, pos2, and read_idx only for shards with >=1 hit (reusing mmap)
     let mut cols2 = vec!["pos1".to_string(), "pos2".to_string()];
     if has_rid {
         cols2.push("read_idx".to_string());
     }
-    let df2 = ParquetReader::new(f2)
+    let df2 = ParquetReader::new(Cursor::new(&mmap[..]))
         .with_columns(Some(cols2))
         .read_parallel(ParallelStrategy::None)
         .set_rechunk(true)
@@ -504,8 +512,8 @@ fn scan_concat_shard_into(
     inv_decay: f64,
     acc: &mut HashMap<u64, [f64; 12]>,
 ) -> Result<()> {
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("read_idx")
         || !schema.contains("chrom")
@@ -768,46 +776,72 @@ pub fn run_gap_pairs(
     };
     let inv_decay = 1.0 / decay_scale.max(1.0);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .context("failed to build gap-pairs rayon pool")?;
+    let merged: HashMap<u64, [f64; 12]> = if shards.is_empty() {
+        HashMap::new()
+    } else {
+        let n_workers = threads.max(1).min(shards.len());
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let locals: Mutex<Vec<HashMap<u64, [f64; 12]>>> = Mutex::new(Vec::with_capacity(n_workers));
 
-    let merged: HashMap<u64, [f64; 12]> = pool.install(|| {
-        shards
-            .par_iter()
-            .try_fold(
-                HashMap::<u64, [f64; 12]>::new,
-                |mut acc, sh| -> Result<HashMap<u64, [f64; 12]>> {
-                    if is_concat {
-                        scan_concat_shard_into(sh, &query, end_window, inv_decay, &mut acc)?;
-                    } else {
-                        scan_shard_into(sh, &query, end_window, inv_decay, &mut acc)?;
-                    }
-                    Ok(acc)
-                },
-            )
-            .try_reduce(HashMap::<u64, [f64; 12]>::new, |mut a, b| {
-                if a.len() < b.len() {
-                    let mut b = b;
-                    for (k, v) in a {
-                        let dst = b.entry(k).or_insert([0.0; 12]);
-                        for j in 0..12 {
-                            dst[j] += v[j];
+        std::thread::scope(|s| {
+            for _ in 0..n_workers {
+                s.spawn(|| {
+                    let mut acc = HashMap::<u64, [f64; 12]>::new();
+                    loop {
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= shards.len() {
+                            break;
+                        }
+                        let res = if is_concat {
+                            scan_concat_shard_into(&shards[i], &query, end_window, inv_decay, &mut acc)
+                        } else {
+                            scan_shard_into(&shards[i], &query, end_window, inv_decay, &mut acc)
+                        };
+                        if let Err(e) = res {
+                            aborted.store(true, Ordering::Relaxed);
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
                         }
                     }
-                    Ok(b)
-                } else {
-                    for (k, v) in b {
-                        let dst = a.entry(k).or_insert([0.0; 12]);
-                        for j in 0..12 {
-                            dst[j] += v[j];
-                        }
+                    if !aborted.load(Ordering::Relaxed) {
+                        locals.lock().unwrap().push(acc);
                     }
-                    Ok(a)
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        let mut out = HashMap::<u64, [f64; 12]>::new();
+        for part in locals.into_inner().unwrap() {
+            if out.len() < part.len() {
+                let mut part = part;
+                for (k, v) in out {
+                    let dst = part.entry(k).or_insert([0.0; 12]);
+                    for j in 0..12 {
+                        dst[j] += v[j];
+                    }
                 }
-            })
-    })?;
+                out = part;
+            } else {
+                for (k, v) in part {
+                    let dst = out.entry(k).or_insert([0.0; 12]);
+                    for j in 0..12 {
+                        dst[j] += v[j];
+                    }
+                }
+            }
+        }
+        out
+    };
 
     let mut rows: Vec<(String, String, [f64; 12])> = merged
         .into_iter()

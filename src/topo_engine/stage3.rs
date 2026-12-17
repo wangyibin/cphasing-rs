@@ -3,9 +3,87 @@ use hashbrown::HashMap;
 use polars::prelude::*;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use walkdir::WalkDir;
+
+/// Map an immutable Parquet shard read-only and close its OS FD immediately so
+/// multi-thousand-shard PQS scans never exhaust ulimit -n (EMFILE) while keeping
+/// OS demand-paged column projection.
+fn open_parquet_mmap(path: &Path) -> Result<memmap2::Mmap> {
+    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mmap = unsafe { memmap2::Mmap::map(&f) }
+        .with_context(|| format!("cannot mmap {}", path.display()))?;
+    drop(f);
+    Ok(mmap)
+}
+
+/// Fold PQS shards across plain OS worker threads (never an outer rayon pool) so
+/// Polars Categorical deserialization cannot recursively work-steal new shards
+/// onto the same thread stack.
+fn run_shards_scoped_fold<T, I, F, M>(
+    shards: &[PathBuf],
+    threads: usize,
+    init: I,
+    process: F,
+    merge: M,
+) -> Result<T>
+where
+    T: Send,
+    I: Fn() -> T + Sync,
+    F: Fn(&mut T, &Path) -> Result<()> + Sync,
+    M: Fn(T, T) -> T + Sync,
+{
+    if shards.is_empty() {
+        return Ok(init());
+    }
+    let n_workers = threads.max(1).min(shards.len());
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let locals: Mutex<Vec<T>> = Mutex::new(Vec::with_capacity(n_workers));
+
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                let mut acc = init();
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= shards.len() {
+                        break;
+                    }
+                    if let Err(e) = process(&mut acc, &shards[i]) {
+                        aborted.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+                if !aborted.load(Ordering::Relaxed) {
+                    locals.lock().unwrap().push(acc);
+                }
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut iter = locals.into_inner().unwrap().into_iter();
+    let Some(mut out) = iter.next() else {
+        return Ok(init());
+    };
+    for part in iter {
+        out = merge(out, part);
+    }
+    Ok(out)
+}
 
 #[inline]
 fn pack_u32(a: u32, b: u32) -> u64 {
@@ -350,8 +428,8 @@ fn scan_profile_shard(
     fit_tri: &mut [f64],
     held_tri: &mut [f64],
 ) -> Result<()> {
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("chrom1")
         || !schema.contains("pos1")
@@ -499,8 +577,8 @@ fn scan_profile_shard_dual(
     fit_q0: &mut [f64],
     held_q0: &mut [f64],
 ) -> Result<bool> {
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("chrom1")
         || !schema.contains("pos1")
@@ -773,8 +851,8 @@ fn scan_profile_concat_shard(
     fit_tri: &mut [f64],
     held_tri: &mut [f64],
 ) -> Result<()> {
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("read_idx")
         || !schema.contains("chrom")
@@ -1600,6 +1678,8 @@ fn verify_reversal_live(
             p.d0,
             decay_f,
             decay_h,
+            tot_of,
+            tot_oh,
         ) {
             return false;
         }
@@ -1624,6 +1704,8 @@ fn q1_contradicts_reversal(
     d0: f64,
     decay_f: &EmpiricalDecay,
     decay_h: &EmpiricalDecay,
+    hyb_tot_f: f64,
+    hyb_tot_h: f64,
 ) -> bool {
     let sum_se = sa + eb;
     let span = bb - ba;
@@ -1699,7 +1781,14 @@ fn q1_contradicts_reversal(
             }
         }
     }
-    if tot_f < 40.0 || tot_h < 40.0 {
+    // In local pericentromeric/homolog q1 blind spots (<16% of hybrid cross-contacts, i.e.
+    // raw q1/(q1+q0_only) < 4.5% at q0_weight=0.25), residual q1 from far non-repetitive ends
+    // can falsely oppose a true q0-supported fix; genuine local q1 (>=16%) still vetoes cleanly.
+    if tot_f < 40.0
+        || tot_h < 40.0
+        || tot_f < 0.16 * hyb_tot_f
+        || tot_h < 0.16 * hyb_tot_h
+    {
         return false;
     }
     let mut pf1 = 0.0f64;
@@ -1738,9 +1827,10 @@ fn solve_chr_profile_poisson(
     ctg_ranges: &[(usize, usize, i64)],
     p: &ProfileParams,
 ) -> (Vec<(usize, bool)>, usize, usize, usize) {
-    solve_chr_profile_poisson_with_guard(mf0, mh0, n_b, ctg_ranges, p, None)
+    solve_chr_profile_poisson_with_guard(mf0, mh0, n_b, ctg_ranges, p, None, true, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_chr_profile_poisson_with_guard(
     mf0: &[f64],
     mh0: &[f64],
@@ -1748,6 +1838,8 @@ fn solve_chr_profile_poisson_with_guard(
     ctg_ranges: &[(usize, usize, i64)],
     p: &ProfileParams,
     q1_guard: Option<(&[f64], &[f64])>,
+    allow_stage_a: bool,
+    allow_stage_c: bool,
 ) -> (Vec<(usize, bool)>, usize, usize, usize) {
     let n_c = ctg_ranges.len();
     let mut perm: Vec<(usize, bool)> = (0..n_c).map(|i| (i, false)).collect();
@@ -1908,9 +2000,9 @@ fn solve_chr_profile_poisson_with_guard(
     let mut eh_n2 = vec![0.0f64; n_b];
 
     // Stage A: Cyclic rotation (symmetric move -> power-law avoids rotated-layout PAVA distortion).
-    // Restricted to Stage 1 (`q1_guard.is_none()`): euchromatic Rabl circles have strong q1 signal,
-    // whereas MAPQ=0 subtelomeric/pericentromeric repeats must never trigger whole-chromosome rotation.
-    if n_c >= 3 && q1_guard.is_none() {
+    // When `q1_guard` is active (low-q1 hybrid primary mode), candidate rotations are also checked
+    // against `q1` non-contradiction so MAPQ=0 repeats cannot rotate q1-anchored chromosomes.
+    if n_c >= 3 && allow_stage_a {
         let (tot_len, _, _) = build_state(
             &perm,
             &bin_order,
@@ -2186,6 +2278,106 @@ fn solve_chr_profile_poisson_with_guard(
                         || dh_al_br <= 1.25 * max_other_h
                     {
                         continue;
+                    }
+                    if let Some((mf_q1, mh_q1)) = q1_guard {
+                        let mut qf_tot = 0.0f64;
+                        let mut qh_tot = 0.0f64;
+                        let mut qf_dl = 0.0f64;
+                        let mut qh_dl = 0.0f64;
+                        let mut q_of_a = vec![0.0f64; bk];
+                        let mut q_oh_a = vec![0.0f64; bk];
+                        let mut q_of_b = vec![0.0f64; n_b - bk];
+                        let mut q_oh_b = vec![0.0f64; n_b - bk];
+                        let mut q_efo1 = vec![0.0f64; bk];
+                        let mut q_efn1 = vec![0.0f64; bk];
+                        let mut q_eho1 = vec![0.0f64; bk];
+                        let mut q_ehn1 = vec![0.0f64; bk];
+                        let mut q_efo2 = vec![0.0f64; n_b - bk];
+                        let mut q_efn2 = vec![0.0f64; n_b - bk];
+                        let mut q_eho2 = vec![0.0f64; n_b - bk];
+                        let mut q_ehn2 = vec![0.0f64; n_b - bk];
+                        for i in 0..bk {
+                            let bi = bin_order[i];
+                            let vaf = vf_q1_0[bi];
+                            let vah = vh_q1_0[bi];
+                            if vaf <= 0.0 && vah <= 0.0 {
+                                continue;
+                            }
+                            let xa = x[i] + shift_a;
+                            let row = bi * n_b;
+                            for j in bk..n_b {
+                                let bj = bin_order[j];
+                                let vbf = vf_q1_0[bj];
+                                let vbh = vh_q1_0[bj];
+                                if vbf <= 0.0 && vbh <= 0.0 {
+                                    continue;
+                                }
+                                let xb = x[j] - sk;
+                                let dn = (xa - xb).abs() + p.d0;
+                                let lfn = -p.alpha * dn.ln();
+                                let fnv = if alpha_is_one {
+                                    1.0 / dn
+                                } else {
+                                    dn.powf(-p.alpha)
+                                };
+                                let fov = ff_mat[i * n_b + j];
+                                let dl = lfn - log_ff[i * n_b + j];
+                                let jj = j - bk;
+                                q_efo1[i] += fov * vbf;
+                                q_efn1[i] += fnv * vbf;
+                                q_eho1[i] += fov * vbh;
+                                q_ehn1[i] += fnv * vbh;
+                                q_efo2[jj] += vaf * fov;
+                                q_efn2[jj] += vaf * fnv;
+                                q_eho2[jj] += vah * fov;
+                                q_ehn2[jj] += vah * fnv;
+                                let mfv = mf_q1[row + bj];
+                                let mhv = mh_q1[row + bj];
+                                if mfv > 0.0 {
+                                    qf_tot += mfv;
+                                    qf_dl += mfv * dl;
+                                    q_of_a[i] += mfv;
+                                    q_of_b[jj] += mfv;
+                                }
+                                if mhv > 0.0 {
+                                    qh_tot += mhv;
+                                    qh_dl += mhv * dl;
+                                    q_oh_a[i] += mhv;
+                                    q_oh_b[jj] += mhv;
+                                }
+                            }
+                        }
+                        if qf_tot >= 40.0
+                            && qh_tot >= 40.0
+                            && qf_tot >= 0.16 * tot_f
+                            && qh_tot >= 0.16 * tot_h
+                        {
+                            let mut qpf1 = 0.0f64;
+                            let mut qph1 = 0.0f64;
+                            for i in 0..bk {
+                                if q_of_a[i] > 0.0 && q_efo1[i] > 0.0 && q_efn1[i] > 0.0 {
+                                    qpf1 += q_of_a[i] * (q_efn1[i] / q_efo1[i]).ln();
+                                }
+                                if q_oh_a[i] > 0.0 && q_eho1[i] > 0.0 && q_ehn1[i] > 0.0 {
+                                    qph1 += q_oh_a[i] * (q_ehn1[i] / q_eho1[i]).ln();
+                                }
+                            }
+                            let mut qpf2 = 0.0f64;
+                            let mut qph2 = 0.0f64;
+                            for jj in 0..(n_b - bk) {
+                                if q_of_b[jj] > 0.0 && q_efo2[jj] > 0.0 && q_efn2[jj] > 0.0 {
+                                    qpf2 += q_of_b[jj] * (q_efn2[jj] / q_efo2[jj]).ln();
+                                }
+                                if q_oh_b[jj] > 0.0 && q_eho2[jj] > 0.0 && q_ehn2[jj] > 0.0 {
+                                    qph2 += q_oh_b[jj] * (q_ehn2[jj] / q_eho2[jj]).ln();
+                                }
+                            }
+                            let q_ll_f = (qf_dl - qpf1).max(qf_dl - qpf2);
+                            let q_ll_h = (qh_dl - qph1).max(qh_dl - qph2);
+                            if q_ll_f < -15.0 && q_ll_h < -15.0 {
+                                continue;
+                            }
+                        }
                     }
                     // Short-range cis baseline guard: a true physical rotation seam `(A_left, B_right)`
                     // sits at 0 bp physical separation, so its tight-window exposure-normalized density
@@ -2864,6 +3056,8 @@ fn solve_chr_profile_poisson_with_guard(
                             p.d0,
                             &decay_f,
                             &decay_h,
+                            tot_of,
+                            tot_oh,
                         ) {
                             continue;
                         }
@@ -3020,10 +3214,11 @@ fn solve_chr_profile_poisson_with_guard(
         }
     }
 
-    // Stage C (Optimization 3B): Strictly guarded Stage-2 low-q1 single-contig Or-opt (k = 1)
-    // relocation. Only runs in hybrid Stage 2 (`q1_guard.is_some()`), only moves contigs <= 1.5 Mb
+    // Stage C (Optimization 3B): Strictly guarded low-q1 single-contig Or-opt (k = 1)
+    // relocation. Only runs when `allow_stage_c` and `q1_guard` are active, only moves contigs <= 1.5 Mb
     // with sparse inter-contig q1 contacts (< 40.0), and requires strong both-split empirical PAVA
     // Profile-Poisson gain + positive full-chromosome LL delta + q1 non-contradiction veto.
+    if allow_stage_c {
     if let Some((mf_q1, mh_q1)) = q1_guard {
         if n_c >= 6 {
             let mut x_new = vec![0.0f64; n_b];
@@ -3514,15 +3709,20 @@ fn solve_chr_profile_poisson_with_guard(
             }
         }
     }
+    }
 
     (perm, n_rots, n_flips, n_revs)
 }
 
-/// Two-stage guarded Profile-Poisson solver:
-///   Stage 1: Pure `q1` solve (preserves 100% of high-MAPQ unique-region decisions).
-///   Stage 2: Guarded hybrid `q1 + q0_weight * q0_only` pass with stricter thresholds and per-move
-///            `q1` non-contradiction veto, rescuing IBD/pericentromeric `q1`-deserts without
-///            allowing repeat noise to flip unique contigs.
+/// Adaptive guarded Profile-Poisson solver:
+///   - High-q1 regime (`q1_frac >= 0.25`, e.g. Pore-C / unique diploid Hi-C):
+///       Stage 1: Pure `q1` solve (preserves 100% of high-MAPQ unique-region decisions).
+///       Stage 2: Guarded hybrid `q1 + q0_weight * q0_only` pass with per-move `q1` veto
+///                (exempting local `<16%` q1 blind spots) + guarded small-contig Or-opt.
+///   - Low-q1 polyploid Hi-C regime (`q1_frac < 0.25`, e.g. >75% MAPQ=0 short-read Hi-C):
+///       Single-pass guarded hybrid `q1 + q0_weight * q0_only` solve with Stage A rotation,
+///       Stage B flips/2-opt, and Stage C Or-opt all protected by `q1_guard` (`Some((mf_q1, mh_q1))`),
+///       so local `<16%` q1 blind spots repair cleanly while local `>=16%` q1 anchors remain veto-protected.
 #[allow(clippy::too_many_arguments)]
 fn solve_chr_profile_poisson_hybrid(
     mf_q1: &[f64],
@@ -3534,15 +3734,63 @@ fn solve_chr_profile_poisson_hybrid(
     p_q1: &ProfileParams,
     q0_weight: f64,
 ) -> (Vec<(usize, bool)>, usize, usize, usize) {
+    let has_q0 = q0_weight > 0.0
+        && ctg_ranges.len() >= 2
+        && n_b >= 3
+        && mf_q0_only.iter().any(|&v| v > 0.0)
+        && mh_q0_only.iter().any(|&v| v > 0.0);
+
+    if !has_q0 {
+        return solve_chr_profile_poisson(mf_q1, mh_q1, n_b, ctg_ranges, p_q1);
+    }
+
+    let tot_q1: f64 = mf_q1.iter().sum::<f64>() + mh_q1.iter().sum::<f64>();
+    let tot_q0_only: f64 = mf_q0_only.iter().sum::<f64>() + mh_q0_only.iter().sum::<f64>();
+    let q1_frac = if tot_q1 + tot_q0_only > 0.0 {
+        tot_q1 / (tot_q1 + tot_q0_only)
+    } else {
+        1.0
+    };
+
+    let p_hyb = ProfileParams {
+        rot_min_gain: p_q1.rot_min_gain.max(300.0),
+        rot_min_ll_per_read: p_q1.rot_min_ll_per_read.max(0.025),
+        opt_min_gain: p_q1.opt_min_gain.max(100.0),
+        opt_min_ll_per_read: p_q1.opt_min_ll_per_read.max(0.010),
+        opt_min_cons: p_q1.opt_min_cons.max(0.055),
+        max_2opt_iters: 24,
+        ..*p_q1
+    };
+
+    if q1_frac < 0.25 {
+        let mf_hyb0: Vec<f64> = mf_q1
+            .iter()
+            .zip(mf_q0_only.iter())
+            .map(|(&q1v, &q0v)| q1v + q0_weight * q0v)
+            .collect();
+        let mh_hyb0: Vec<f64> = mh_q1
+            .iter()
+            .zip(mh_q0_only.iter())
+            .map(|(&q1v, &q0v)| q1v + q0_weight * q0v)
+            .collect();
+        let p_hyb_primary = ProfileParams {
+            max_2opt_iters: p_hyb.max_2opt_iters.max(ctg_ranges.len().min(64)),
+            ..p_hyb
+        };
+        return solve_chr_profile_poisson_with_guard(
+            &mf_hyb0,
+            &mh_hyb0,
+            n_b,
+            ctg_ranges,
+            &p_hyb_primary,
+            Some((mf_q1, mh_q1)),
+            true,
+            true,
+        );
+    }
+
     let (perm1, nr1, nf1, nrev1) =
         solve_chr_profile_poisson(mf_q1, mh_q1, n_b, ctg_ranges, p_q1);
-    if q0_weight <= 0.0 || ctg_ranges.len() < 2 || n_b < 3 {
-        return (perm1, nr1, nf1, nrev1);
-    }
-    let has_q0 = mf_q0_only.iter().any(|&v| v > 0.0) && mh_q0_only.iter().any(|&v| v > 0.0);
-    if !has_q0 {
-        return (perm1, nr1, nf1, nrev1);
-    }
 
     // Build bin permutation and contig ranges corresponding to Stage-1 output `perm1`
     let mut bin_perm1: Vec<usize> = Vec::with_capacity(n_b);
@@ -3583,15 +3831,6 @@ fn solve_chr_profile_poisson_hybrid(
         }
     }
 
-    let p_hyb = ProfileParams {
-        rot_min_gain: p_q1.rot_min_gain.max(300.0),
-        rot_min_ll_per_read: p_q1.rot_min_ll_per_read.max(0.025),
-        opt_min_gain: p_q1.opt_min_gain.max(100.0),
-        opt_min_ll_per_read: p_q1.opt_min_ll_per_read.max(0.010),
-        opt_min_cons: p_q1.opt_min_cons.max(0.055),
-        max_2opt_iters: 24,
-        ..*p_q1
-    };
     let (perm2, nr2, nf2, nrev2) = solve_chr_profile_poisson_with_guard(
         &mf_hyb_p,
         &mh_hyb_p,
@@ -3599,6 +3838,8 @@ fn solve_chr_profile_poisson_hybrid(
         &ranges_p,
         &p_hyb,
         Some((&mf_q1_p, &mh_q1_p)),
+        false,
+        true,
     );
     if nr2 + nf2 + nrev2 == 0 {
         return (perm1, nr1, nf1, nrev1);
@@ -3639,11 +3880,6 @@ pub fn run_profile_3c(
         return Ok(());
     };
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .context("failed to build profile-3c rayon pool")?;
-
     let total_tri = layout.total_tri;
     let q0_shards = if !is_concat
         && min_mapq >= 1
@@ -3656,60 +3892,39 @@ pub fn run_profile_3c(
     };
 
     let (fit_tri, held_tri, fit_q0_opt, held_q0_opt) = if !q0_shards.is_empty() {
-        let (fq1, hq1, fq0, hq0, all_have_mq) = pool.install(|| {
-            q0_shards
-                .par_iter()
-                .try_fold(
-                    || {
-                        (
-                            vec![0.0f64; total_tri],
-                            vec![0.0f64; total_tri],
-                            vec![0.0f64; total_tri],
-                            vec![0.0f64; total_tri],
-                            true,
-                        )
-                    },
-                    |(mut f1, mut h1, mut f0, mut h0, mut ok_mq), sh| -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, bool)> {
-                        let has_mq = scan_profile_shard_dual(
-                            sh,
-                            &layout,
-                            min_mapq,
-                            &mut f1,
-                            &mut h1,
-                            &mut f0,
-                            &mut h0,
-                        )?;
-                        ok_mq = ok_mq && has_mq;
-                        Ok((f1, h1, f0, h0, ok_mq))
-                    },
+        let (fq1, hq1, fq0, hq0, all_have_mq) = run_shards_scoped_fold(
+            &q0_shards,
+            threads,
+            || {
+                (
+                    vec![0.0f64; total_tri],
+                    vec![0.0f64; total_tri],
+                    vec![0.0f64; total_tri],
+                    vec![0.0f64; total_tri],
+                    true,
                 )
-                .try_reduce(
-                    || {
-                        (
-                            vec![0.0f64; total_tri],
-                            vec![0.0f64; total_tri],
-                            vec![0.0f64; total_tri],
-                            vec![0.0f64; total_tri],
-                            true,
-                        )
-                    },
-                    |(mut a1, mut b1, mut a0, mut b0, ok1), (c1, d1, c0, d0, ok2)| {
-                        for (x, y) in a1.iter_mut().zip(c1.iter()) {
-                            *x += *y;
-                        }
-                        for (x, y) in b1.iter_mut().zip(d1.iter()) {
-                            *x += *y;
-                        }
-                        for (x, y) in a0.iter_mut().zip(c0.iter()) {
-                            *x += *y;
-                        }
-                        for (x, y) in b0.iter_mut().zip(d0.iter()) {
-                            *x += *y;
-                        }
-                        Ok((a1, b1, a0, b0, ok1 && ok2))
-                    },
-                )
-        })?;
+            },
+            |(f1, h1, f0, h0, ok_mq), sh| -> Result<()> {
+                let has_mq = scan_profile_shard_dual(sh, &layout, min_mapq, f1, h1, f0, h0)?;
+                *ok_mq = *ok_mq && has_mq;
+                Ok(())
+            },
+            |(mut a1, mut b1, mut a0, mut b0, ok1), (c1, d1, c0, d0, ok2)| {
+                for (x, y) in a1.iter_mut().zip(c1.iter()) {
+                    *x += *y;
+                }
+                for (x, y) in b1.iter_mut().zip(d1.iter()) {
+                    *x += *y;
+                }
+                for (x, y) in a0.iter_mut().zip(c0.iter()) {
+                    *x += *y;
+                }
+                for (x, y) in b0.iter_mut().zip(d0.iter()) {
+                    *x += *y;
+                }
+                (a1, b1, a0, b0, ok1 && ok2)
+            },
+        )?;
         if all_have_mq {
             (fq1, hq1, Some(fq0), Some(hq0))
         } else {
@@ -3724,29 +3939,21 @@ pub fn run_profile_3c(
                 File::create(output)?;
                 return Ok(());
             }
-            let (ft, ht) = pool.install(|| {
-                shards
-                    .par_iter()
-                    .try_fold(
-                        || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
-                        |(mut ft, mut ht), sh| -> Result<(Vec<f64>, Vec<f64>)> {
-                            scan_profile_shard(sh, &layout, &mut ft, &mut ht)?;
-                            Ok((ft, ht))
-                        },
-                    )
-                    .try_reduce(
-                        || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
-                        |(mut f1, mut h1), (f2, h2)| {
-                            for (a, b) in f1.iter_mut().zip(f2.iter()) {
-                                *a += *b;
-                            }
-                            for (a, b) in h1.iter_mut().zip(h2.iter()) {
-                                *a += *b;
-                            }
-                            Ok((f1, h1))
-                        },
-                    )
-            })?;
+            let (ft, ht) = run_shards_scoped_fold(
+                &shards,
+                threads,
+                || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
+                |(ft, ht), sh| scan_profile_shard(sh, &layout, ft, ht),
+                |(mut f1, mut h1), (f2, h2)| {
+                    for (a, b) in f1.iter_mut().zip(f2.iter()) {
+                        *a += *b;
+                    }
+                    for (a, b) in h1.iter_mut().zip(h2.iter()) {
+                        *a += *b;
+                    }
+                    (f1, h1)
+                },
+            )?;
             (ft, ht, None, None)
         }
     } else {
@@ -3766,37 +3973,35 @@ pub fn run_profile_3c(
             File::create(output)?;
             return Ok(());
         }
-        let (ft, ht) = pool.install(|| {
-            shards
-                .par_iter()
-                .try_fold(
-                    || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
-                    |(mut ft, mut ht), sh| -> Result<(Vec<f64>, Vec<f64>)> {
-                        if is_concat {
-                            scan_profile_concat_shard(sh, &layout, min_mapq, &mut ft, &mut ht)?;
-                        } else {
-                            scan_profile_shard(sh, &layout, &mut ft, &mut ht)?;
-                        }
-                        Ok((ft, ht))
-                    },
-                )
-                .try_reduce(
-                    || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
-                    |(mut f1, mut h1), (f2, h2)| {
-                        for (a, b) in f1.iter_mut().zip(f2.iter()) {
-                            *a += *b;
-                        }
-                        for (a, b) in h1.iter_mut().zip(h2.iter()) {
-                            *a += *b;
-                        }
-                        Ok((f1, h1))
-                    },
-                )
-        })?;
+        let (ft, ht) = run_shards_scoped_fold(
+            &shards,
+            threads,
+            || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
+            |(ft, ht), sh| {
+                if is_concat {
+                    scan_profile_concat_shard(sh, &layout, min_mapq, ft, ht)
+                } else {
+                    scan_profile_shard(sh, &layout, ft, ht)
+                }
+            },
+            |(mut f1, mut h1), (f2, h2)| {
+                for (a, b) in f1.iter_mut().zip(f2.iter()) {
+                    *a += *b;
+                }
+                for (a, b) in h1.iter_mut().zip(h2.iter()) {
+                    *a += *b;
+                }
+                (f1, h1)
+            },
+        )?;
         (ft, ht, None, None)
     };
 
     let params = ProfileParams::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .context("failed to build profile-3c rayon pool")?;
     // Schedule largest chromosomes first so Rayon workers never straggle on tail chromosomes.
     let mut chr_order: Vec<usize> = (0..layout.n_chrs).collect();
     chr_order.sort_by(|&a, &b| {
@@ -4072,8 +4277,8 @@ fn scan_chimera_shard(
     bin_bp: i64,
     acc: &mut ChimeraAcc,
 ) -> Result<()> {
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("chrom1")
         || !schema.contains("pos1")
@@ -4281,8 +4486,8 @@ fn scan_chimera_concat_shard(
     bin_bp: i64,
     acc: &mut ChimeraAcc,
 ) -> Result<()> {
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("read_idx")
         || !schema.contains("chrom")
@@ -4513,28 +4718,20 @@ pub fn run_chimera_audit(
         return Ok(());
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .context("failed to build chimera-audit rayon pool")?;
-
     let n_u = inp.n_u;
-    let acc = pool.install(|| {
-        shards
-            .par_iter()
-            .try_fold(
-                || ChimeraAcc::new(n_u),
-                |mut a, sh| -> Result<ChimeraAcc> {
-                    if is_concat {
-                        scan_chimera_concat_shard(sh, &inp, min_mapq, bin_bp, &mut a)?;
-                    } else {
-                        scan_chimera_shard(sh, &inp, bin_bp, &mut a)?;
-                    }
-                    Ok(a)
-                },
-            )
-            .try_reduce(|| ChimeraAcc::new(n_u), |a, b| Ok(a.merge(b)))
-    })?;
+    let acc = run_shards_scoped_fold(
+        &shards,
+        threads,
+        || ChimeraAcc::new(n_u),
+        |a, sh| {
+            if is_concat {
+                scan_chimera_concat_shard(sh, &inp, min_mapq, bin_bp, a)
+            } else {
+                scan_chimera_shard(sh, &inp, bin_bp, a)
+            }
+        },
+        |a, b| a.merge(b),
+    )?;
 
     // Derive compact per-u chromosome and base-chromosome counts from u_bin
     let mut u_chr: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n_u];
@@ -4554,6 +4751,11 @@ pub fn run_chimera_audit(
         u_chr[u] = ch_m.into_iter().collect();
         u_bchr[u] = bc_m.into_iter().collect();
     }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .context("failed to build chimera-audit rayon pool")?;
 
     let breaks: Vec<(u32, usize, &'static str)> = pool.install(|| {
         inp.contigs

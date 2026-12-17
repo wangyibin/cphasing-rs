@@ -1,14 +1,13 @@
 use anyhow::{Context, Result, bail};
 use hashbrown::{HashMap, HashSet};
 use polars::prelude::*;
-use rayon::prelude::*;
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use twox_hash::XxHash64;
 use walkdir::WalkDir;
 
@@ -946,8 +945,9 @@ fn write_pqs_metadata(
 fn write_parquet_fast(path: &Path, df: &mut DataFrame) -> Result<()> {
     let f = File::create(path)?;
     let mut bw = BufWriter::with_capacity(4 * 1024 * 1024, f);
+    let zstd_lvl = ZstdLevel::try_new(1).ok();
     ParquetWriter::new(&mut bw)
-        .with_compression(ParquetCompression::Lz4Raw)
+        .with_compression(ParquetCompression::Zstd(zstd_lvl))
         .with_statistics(StatisticsOptions::empty())
         .set_parallel(false)
         .finish(df)?;
@@ -960,9 +960,12 @@ fn contract_pairs_shard(
     idx: usize,
     ctx: &ContractContext,
     output: &Path,
+    q1_only: bool,
 ) -> Result<(u64, u64, u64, u64)> {
-    let file = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(file);
+    // Read whole shard sequentially and close the OS FD immediately so fast multi-thousand-shard
+    // runs never hit EMFILE under default ulimit -n=1024 from Polars async mmap unmap queues.
+    let bytes = fs::read(shard).with_context(|| format!("cannot open {}", shard.display()))?;
+    let mut reader = ParquetReader::new(std::io::Cursor::new(bytes));
     let schema = reader.schema()?.clone();
     let has_read_idx = schema.contains("read_idx");
     let has_mapq = schema.contains("mapq");
@@ -1064,6 +1067,9 @@ fn contract_pairs_shard(
                         continue;
                     };
                     let mapq_v = mq.as_ref().map(|m| m.get_or(i, 60)).unwrap_or(60);
+                    if q1_only && mapq_v < 1 {
+                        continue;
+                    }
                     let out_row = o_c1.len() as u32;
                     if mapq_v >= 1 {
                         q1_idx.push(out_row);
@@ -1087,6 +1093,9 @@ fn contract_pairs_shard(
                         continue;
                     };
                     let mapq_v = mq.as_ref().map(|m| m.get_or(i, 60)).unwrap_or(60);
+                    if q1_only && mapq_v < 1 {
+                        continue;
+                    }
                     let u = if let Some(s) = ridx.and_then(|r| r.get(i)) {
                         ContractContext::det_u01_pair(s, pos1, pos2, i)
                     } else {
@@ -1170,6 +1179,9 @@ fn contract_pairs_shard(
                     } else {
                         mapq_v
                     };
+                    if q1_only && eff_mq < 1 {
+                        continue;
+                    }
                     deconv_q0 += 1;
                     let out_row = o_c1.len() as u32;
                     if eff_mq >= 1 {
@@ -1226,6 +1238,11 @@ fn contract_pairs_shard(
         Series::new("mapq".into(), o_mq).into_column(),
     ])?;
 
+    if q1_only {
+        write_parquet_fast(&output.join("q1").join(format!("{idx}.parquet")), &mut out_q0)?;
+        return Ok((0, q1_n, 0, deconv_q1));
+    }
+
     write_parquet_fast(&output.join("q0").join(format!("{idx}.parquet")), &mut out_q0)?;
 
     let mut out_q1 = if q1_n == q0_n {
@@ -1243,9 +1260,10 @@ fn contract_concat_shard(
     idx: usize,
     ctx: &ContractContext,
     output: &Path,
+    q1_only: bool,
 ) -> Result<(u64, u64, u64, u64)> {
-    let file = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(file);
+    let bytes = fs::read(shard).with_context(|| format!("cannot open {}", shard.display()))?;
+    let mut reader = ParquetReader::new(std::io::Cursor::new(bytes));
     let schema = reader.schema()?.clone();
     let is_v02_full = schema.contains("read_length")
         && schema.contains("read_start")
@@ -1468,6 +1486,9 @@ fn contract_concat_shard(
                             continue;
                         };
                         let mq_v = mq.get_or(i, 60);
+                        if q1_only && mq_v < 1 {
+                            continue;
+                        }
                         let out_row = o_c.len() as u32;
                         if mq_v >= 1 {
                             q1_idx.push(out_row);
@@ -1515,6 +1536,9 @@ fn contract_concat_shard(
                                     continue;
                                 };
                                 let mq_v = mq.get_or(i, 60);
+                                if q1_only && mq_v < 1 {
+                                    continue;
+                                }
                                 let out_row = o_c.len() as u32;
                                 if mq_v >= 1 {
                                     q1_idx.push(out_row);
@@ -1588,6 +1612,9 @@ fn contract_concat_shard(
                                         continue;
                                     };
                                     let mq_v = mq.get_or(i, 60);
+                                    if q1_only && mq_v < 1 {
+                                        continue;
+                                    }
                                     let out_row = o_c.len() as u32;
                                     if mq_v >= 1 {
                                         q1_idx.push(out_row);
@@ -1631,6 +1658,9 @@ fn contract_concat_shard(
                                             || !ctx.multi_has_res_pref[b_idx as usize]);
                                     let keep_q1 = !has_conf && (is_conf || allow_unconf_res);
                                     let eff_mq = if keep_q1 { raw_mq } else { 0u8 };
+                                    if q1_only && eff_mq < 1 {
+                                        continue;
+                                    }
                                     deconv_q0 += 1;
                                     let out_row = o_c.len() as u32;
                                     if eff_mq >= 1 {
@@ -1738,6 +1768,9 @@ fn contract_concat_shard(
                                 continue;
                             };
                             let mq_v = mq.get_or(i, 60);
+                            if q1_only && mq_v < 1 {
+                                continue;
+                            }
                             let out_row = o_c.len() as u32;
                             if mq_v >= 1 {
                                 q1_idx.push(out_row);
@@ -1784,6 +1817,9 @@ fn contract_concat_shard(
                                     || !ctx.multi_has_res_pref[b_idx as usize]);
                             let keep_q1 = !has_conf && (is_conf || allow_unconf_res);
                             let eff_mq = if keep_q1 { raw_mq } else { 0u8 };
+                            if q1_only && eff_mq < 1 {
+                                continue;
+                            }
                             deconv_q0 += 1;
                             let out_row = o_c.len() as u32;
                             if eff_mq >= 1 {
@@ -1826,6 +1862,10 @@ fn contract_concat_shard(
             cat_series_from_u32("filter_reason", o_fr_idx, &fr_rev_map).into_column(),
         ])?;
 
+        if q1_only {
+            write_parquet_fast(&output.join("q1").join(format!("{idx}.parquet")), &mut out_q0)?;
+            return Ok((0, q1_n, 0, deconv_q1));
+        }
         write_parquet_fast(&output.join("q0").join(format!("{idx}.parquet")), &mut out_q0)?;
         let mut out_q1 = if q1_n == q0_n {
             out_q0
@@ -1973,6 +2013,9 @@ fn contract_concat_shard(
                         continue;
                     };
                     let mq_v = mq.as_ref().map(|v| v.get_or(i, 60)).unwrap_or(60);
+                    if q1_only && mq_v < 1 {
+                        continue;
+                    }
                     let out_row = o_c.len() as u32;
                     if mq_v >= 1 {
                         q1_idx.push(out_row);
@@ -2010,6 +2053,9 @@ fn contract_concat_shard(
                             || !ctx.multi_has_res_pref[b_idx as usize]);
                     let keep_q1 = !has_conf && (is_conf || allow_unconf_res);
                     let eff_mq = if keep_q1 { raw_mq } else { 0u8 };
+                    if q1_only && eff_mq < 1 {
+                        continue;
+                    }
                     deconv_q0 += 1;
                     let out_row = o_c.len() as u32;
                     if eff_mq >= 1 {
@@ -2052,6 +2098,10 @@ fn contract_concat_shard(
         Series::new("mapping_quality".into(), o_mq).into_column(),
     ])?;
 
+    if q1_only {
+        write_parquet_fast(&output.join("q1").join(format!("{idx}.parquet")), &mut out_q0)?;
+        return Ok((0, q1_n, 0, deconv_q1));
+    }
     write_parquet_fast(&output.join("q0").join(format!("{idx}.parquet")), &mut out_q0)?;
     let mut out_q1 = if q1_n == q0_n {
         out_q0
@@ -2266,6 +2316,7 @@ pub fn run_contract_batch(
     fasta_plan: Option<&Path>,
     source_fasta: Option<&Path>,
     out_fasta: Option<&Path>,
+    q1_only: bool,
     threads: usize,
 ) -> Result<()> {
     let ctx = ContractContext::build(map_path, block_sizes, bridge_routing)?;
@@ -2285,9 +2336,16 @@ pub fn run_contract_batch(
 
     let mut jobs: Vec<Job> = Vec::new();
     if let (Some(inp), Some(out)) = (pairs_input, pairs_output) {
-        fs::create_dir_all(out.join("q0"))?;
+        if !q1_only {
+            fs::create_dir_all(out.join("q0"))?;
+        }
         fs::create_dir_all(out.join("q1"))?;
-        for (idx, shard) in collect_shards(&inp.join("q0"))?.into_iter().enumerate() {
+        let src_dir = if q1_only && inp.join("q1").is_dir() {
+            inp.join("q1")
+        } else {
+            inp.join("q0")
+        };
+        for (idx, shard) in collect_shards(&src_dir)?.into_iter().enumerate() {
             jobs.push(Job::Pairs {
                 idx,
                 shard,
@@ -2296,9 +2354,16 @@ pub fn run_contract_batch(
         }
     }
     if let (Some(inp), Some(out)) = (concat_input, concat_output) {
-        fs::create_dir_all(out.join("q0"))?;
+        if !q1_only {
+            fs::create_dir_all(out.join("q0"))?;
+        }
         fs::create_dir_all(out.join("q1"))?;
-        for (idx, shard) in collect_shards(&inp.join("q0"))?.into_iter().enumerate() {
+        let src_dir = if q1_only && !ctx.has_multi() && inp.join("q1").is_dir() {
+            inp.join("q1")
+        } else {
+            inp.join("q0")
+        };
+        for (idx, shard) in collect_shards(&src_dir)?.into_iter().enumerate() {
             jobs.push(Job::Concat {
                 idx,
                 shard,
@@ -2317,38 +2382,74 @@ pub fn run_contract_batch(
     let cd1 = AtomicU64::new(0);
     let mut fasta_res: Result<bool> = Ok(false);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .context("failed to create contract-batch thread pool")?;
+    // Use std::thread::scope + lock-free AtomicUsize queue instead of rayon par_iter:
+    // Polars Categorical deserialization dispatches onto its internal rayon pool, and running
+    // thousands of shards inside an outer rayon pool causes wait_until_cold() to recursively
+    // work-steal new shards onto the same thread stack until stack overflow.
+    let next_job = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let n_workers = if jobs.is_empty() {
+        0
+    } else {
+        threads.max(1).min(jobs.len())
+    };
 
-    let pqs_res: Result<()> = pool.scope(|s| {
+    std::thread::scope(|s| {
         if let (Some(fp), Some(sf), Some(of)) = (fasta_plan, source_fasta, out_fasta) {
-            s.spawn(|_| {
+            s.spawn(|| {
                 fasta_res = write_block_fasta_from_plan(fp, sf, of);
             });
         }
-        jobs.par_iter().try_for_each(|job| -> Result<()> {
-            match job {
-                Job::Pairs { idx, shard, out_dir } => {
-                    let (n0, n1, d0, d1) = contract_pairs_shard(shard, *idx, &ctx, out_dir)?;
-                    pq0.fetch_add(n0, Ordering::Relaxed);
-                    pq1.fetch_add(n1, Ordering::Relaxed);
-                    pd0.fetch_add(d0, Ordering::Relaxed);
-                    pd1.fetch_add(d1, Ordering::Relaxed);
+        for _ in 0..n_workers {
+            s.spawn(|| loop {
+                if aborted.load(Ordering::Relaxed) {
+                    break;
                 }
-                Job::Concat { idx, shard, out_dir } => {
-                    let (n0, n1, d0, d1) = contract_concat_shard(shard, *idx, &ctx, out_dir)?;
-                    cq0.fetch_add(n0, Ordering::Relaxed);
-                    cq1.fetch_add(n1, Ordering::Relaxed);
-                    cd0.fetch_add(d0, Ordering::Relaxed);
-                    cd1.fetch_add(d1, Ordering::Relaxed);
+                let i = next_job.fetch_add(1, Ordering::Relaxed);
+                if i >= jobs.len() {
+                    break;
                 }
-            }
-            Ok(())
-        })
+                let res: Result<()> = match &jobs[i] {
+                    Job::Pairs { idx, shard, out_dir } => {
+                        match contract_pairs_shard(shard, *idx, &ctx, out_dir, q1_only) {
+                            Ok((n0, n1, d0, d1)) => {
+                                pq0.fetch_add(n0, Ordering::Relaxed);
+                                pq1.fetch_add(n1, Ordering::Relaxed);
+                                pd0.fetch_add(d0, Ordering::Relaxed);
+                                pd1.fetch_add(d1, Ordering::Relaxed);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Job::Concat { idx, shard, out_dir } => {
+                        match contract_concat_shard(shard, *idx, &ctx, out_dir, q1_only) {
+                            Ok((n0, n1, d0, d1)) => {
+                                cq0.fetch_add(n0, Ordering::Relaxed);
+                                cq1.fetch_add(n1, Ordering::Relaxed);
+                                cd0.fetch_add(d0, Ordering::Relaxed);
+                                cd1.fetch_add(d1, Ordering::Relaxed);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                if let Err(e) = res {
+                    aborted.store(true, Ordering::Relaxed);
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    break;
+                }
+            });
+        }
     });
-    pqs_res?;
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
     let fasta_written = fasta_res?;
 
     let pfq0 = pq0.load(Ordering::Relaxed);

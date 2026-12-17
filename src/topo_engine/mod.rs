@@ -58,6 +58,7 @@ pub fn dispatch(command: TopoEngineCommands) -> Result<()> {
             fasta_plan,
             source_fasta,
             out_fasta,
+            q1_only,
             threads,
         } => {
             ensure!(
@@ -86,6 +87,7 @@ pub fn dispatch(command: TopoEngineCommands) -> Result<()> {
                 fasta_plan.as_deref(),
                 source_fasta.as_deref(),
                 out_fasta.as_deref(),
+                q1_only,
                 threads.max(1),
             )
         }
@@ -227,6 +229,7 @@ mod tests {
             fasta_plan: None,
             source_fasta: None,
             out_fasta: None,
+            q1_only: false,
             threads: 1,
         })
         .unwrap_err();
@@ -243,6 +246,7 @@ mod tests {
             fasta_plan: Some(PathBuf::from("plan.tsv")),
             source_fasta: Some(PathBuf::from("src.fa")),
             out_fasta: None,
+            q1_only: false,
             threads: 1,
         })
         .unwrap_err();

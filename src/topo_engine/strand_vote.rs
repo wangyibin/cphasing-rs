@@ -68,6 +68,7 @@ fn default_window_u() -> f64 {
 struct StrandVoteOutput {
     has_seq: bool,
     votes: std::collections::BTreeMap<String, [u64; 2]>,
+    pos_hints: std::collections::BTreeMap<String, [f64; 4]>,
 }
 
 #[derive(Default)]
@@ -319,7 +320,7 @@ fn vote_family(
     window_u: f32,
     needed_map: &HashMap<String, usize>,
     kmers_by_uid: &[UtgKmers],
-) -> Vec<(String, [u64; 2])> {
+) -> Vec<(String, [u64; 2], Option<[f64; 4]>)> {
     if fam.anchors.is_empty() || fam.queries.is_empty() {
         return Vec::new();
     }
@@ -377,13 +378,17 @@ fn vote_family(
     }
     drop(hap_counts);
 
+    const N_POS_BINS: usize = 100;
     let mut out = Vec::with_capacity(fam.queries.len());
     let mut q_cnt: HashMap<u64, u8> = HashMap::new();
     let mut q_hits: Vec<(u64, f32, bool)> = Vec::new();
+    let mut sib_hits: Vec<(f32, bool)> = Vec::new();
+    let mut peak_us: Vec<f32> = Vec::new();
     for q in &fam.queries {
         let q_hid = hap_to_id.get(q.hap.as_str()).copied().unwrap_or(u16::MAX);
         q_cnt.clear();
         q_hits.clear();
+        sib_hits.clear();
         iter_contig_kmers(
             &q.segs,
             q.u0,
@@ -404,6 +409,7 @@ fn vote_family(
         );
         let mut n_keep: u64 = 0;
         let mut n_flip: u64 = 0;
+        let mut bin_tot = [0u64; N_POS_BINS];
         for &(canon, u_q, strand_q) in &q_hits {
             if q_cnt.get(&canon).copied().unwrap_or(cap) > max_freq {
                 continue;
@@ -413,8 +419,12 @@ fn vote_family(
                     if h_a == q_hid {
                         continue;
                     }
+                    let same_s = strand_q == strand_a;
+                    let bi = ((u_a.clamp(0.0, 1.0) * (N_POS_BINS as f32 - 1e-4)) as usize).min(N_POS_BINS - 1);
+                    bin_tot[bi] += 1;
+                    sib_hits.push((u_a, same_s));
                     if (u_a - u_q).abs() <= window_u {
-                        if strand_q == strand_a {
+                        if same_s {
                             n_keep += 1;
                         } else {
                             n_flip += 1;
@@ -423,7 +433,47 @@ fn vote_family(
                 }
             }
         }
-        out.push((q.id.clone(), [n_keep, n_flip]));
+        let pos_hint = if !sib_hits.is_empty() {
+            let mut best_b: usize = 0;
+            let mut best_w: u64 = 0;
+            for b in 0..N_POS_BINS {
+                let mut w = bin_tot[b];
+                if b > 0 {
+                    w += bin_tot[b - 1];
+                }
+                if b + 1 < N_POS_BINS {
+                    w += bin_tot[b + 1];
+                }
+                if w > best_w {
+                    best_w = w;
+                    best_b = b;
+                }
+            }
+            let u_center = ((best_b as f32) + 0.5) / (N_POS_BINS as f32);
+            let mut pk_keep: u64 = 0;
+            let mut pk_flip: u64 = 0;
+            peak_us.clear();
+            for &(u_a, same_s) in &sib_hits {
+                if (u_a - u_center).abs() <= 0.04 {
+                    peak_us.push(u_a);
+                    if same_s {
+                        pk_keep += 1;
+                    } else {
+                        pk_flip += 1;
+                    }
+                }
+            }
+            if !peak_us.is_empty() {
+                peak_us.sort_unstable_by(|a, b| a.total_cmp(b));
+                let u_best = peak_us[peak_us.len() / 2] as f64;
+                Some([u_best, pk_keep as f64, pk_flip as f64, sib_hits.len() as f64])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        out.push((q.id.clone(), [n_keep, n_flip], pos_hint));
     }
     out
 }
@@ -482,9 +532,10 @@ pub fn run_strand_vote(
         stream_gfa_kmers(gfa_path, &needed_map, spec.k, spec.mask, &pool)?;
 
     let mut votes = std::collections::BTreeMap::new();
+    let mut pos_hints = std::collections::BTreeMap::new();
     if has_seq && !needed_map.is_empty() {
         let win_u = spec.window_u.max(0.0) as f32;
-        let fam_results: Vec<Vec<(String, [u64; 2])>> = pool.install(|| {
+        let fam_results: Vec<Vec<(String, [u64; 2], Option<[f64; 4]>)>> = pool.install(|| {
             spec.families
                 .par_iter()
                 .map(|fam| {
@@ -500,13 +551,16 @@ pub fn run_strand_vote(
                 .collect()
         });
         for fres in fam_results {
-            for (qid, counts) in fres {
+            for (qid, counts, hint) in fres {
+                if let Some(h_arr) = hint {
+                    pos_hints.insert(qid.clone(), h_arr);
+                }
                 votes.insert(qid, counts);
             }
         }
     }
 
-    let out = StrandVoteOutput { has_seq, votes };
+    let out = StrandVoteOutput { has_seq, votes, pos_hints };
     let out_file = File::create(output_json)
         .with_context(|| format!("failed to create strand-vote output {}", output_json.display()))?;
     serde_json::to_writer(BufWriter::new(out_file), &out)
@@ -659,6 +713,24 @@ mod tests {
         assert_eq!((v3[0].as_u64().unwrap(), v3[1].as_u64().unwrap()), (0, 0), "q3_repeat={v3}");
         let vfar = &votes["q1_far"];
         assert_eq!((vfar[0].as_u64().unwrap(), vfar[1].as_u64().unwrap()), (0, 0), "q1_far={vfar}");
+
+        // pos_hints must pinpoint q1_far's true homologous coordinate (~0.25) & FLIP orientation
+        // even though local votes within window_u around u=0.90 are zero!
+        let ph = res["pos_hints"].as_object().unwrap();
+        let ph_far = ph["q1_far"].as_array().unwrap();
+        let u_best = ph_far[0].as_f64().unwrap();
+        let pk_keep = ph_far[1].as_f64().unwrap();
+        let pk_flip = ph_far[2].as_f64().unwrap();
+        let tot_fam = ph_far[3].as_f64().unwrap();
+        assert!(
+            (u_best - 0.25).abs() <= 0.05,
+            "expected q1_far u_best near 0.25, got {u_best}"
+        );
+        assert!(pk_flip >= 80.0 && pk_keep == 0.0, "q1_far peak votes=({pk_keep}, {pk_flip})");
+        // q1 spans 25% of the 80 kb synthetic anchor, so the +-0.04 (8% wide) peak window
+        // captures ~8/25 = 32% of its hits with 100% FLIP consensus.
+        assert!(pk_flip / tot_fam.max(1.0) >= 0.25, "expected >=25% of 0.25-span hits in +-0.04 window, got {pk_flip}/{tot_fam}");
+        assert!(!ph.contains_key("q3_repeat"), "20x repeat must not emit a pos_hint");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,13 +2,91 @@ use anyhow::{Context, Result, bail};
 use flate2::read::MultiGzDecoder;
 use hashbrown::HashMap;
 use polars::prelude::*;
-use rayon::prelude::*;
 use std::fs::File;
 use std::hash::Hasher;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use twox_hash::XxHash64;
 use walkdir::WalkDir;
+
+/// Map an immutable Parquet shard read-only and close its OS FD immediately.
+/// On POSIX/Linux, closing the FD after mmap() keeps the mapping valid until unmap
+/// while preserving OS demand-paged column projection and avoiding Polars's async
+/// mmap-unmap FD buildup (EMFILE under ulimit -n=1024 on multi-thousand-shard PQS).
+fn open_parquet_mmap(path: &Path) -> Result<memmap2::Mmap> {
+    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mmap = unsafe { memmap2::Mmap::map(&f) }
+        .with_context(|| format!("cannot mmap {}", path.display()))?;
+    drop(f);
+    Ok(mmap)
+}
+
+/// Process PQS shards across plain OS worker threads (never an outer rayon pool)
+/// so Polars's internal rayon pool cannot recursively work-steal new shards onto
+/// the same thread stack.
+fn run_shards_scoped<T, F, I, M>(
+    shards: &[PathBuf],
+    threads: usize,
+    init: I,
+    process: F,
+    merge: M,
+) -> Result<T>
+where
+    T: Send,
+    I: Fn() -> T + Sync,
+    F: Fn(&Path) -> Result<T> + Sync,
+    M: Fn(T, T) -> T + Sync,
+{
+    if shards.is_empty() {
+        return Ok(init());
+    }
+    let n_workers = threads.max(1).min(shards.len());
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let locals: Mutex<Vec<T>> = Mutex::new(Vec::with_capacity(n_workers));
+
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                let mut acc = init();
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= shards.len() {
+                        break;
+                    }
+                    match process(&shards[i]) {
+                        Ok(part) => {
+                            acc = merge(acc, part);
+                        }
+                        Err(e) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+                locals.lock().unwrap().push(acc);
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut out = init();
+    for part in locals.into_inner().unwrap() {
+        out = merge(out, part);
+    }
+    Ok(out)
+}
 
 pub struct GlobalMatrixConfig {
     pub contigs_path: PathBuf,
@@ -556,8 +634,8 @@ fn process_pairs_shard(
     inv_decay: f64,
 ) -> Result<ShardAcc> {
     let mut acc = ShardAcc::new(table.names.len());
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("chrom1")
         || !schema.contains("pos1")
@@ -844,8 +922,8 @@ fn process_concat_shard(
     inv_decay: f64,
 ) -> Result<ShardAcc> {
     let mut acc = ShardAcc::new(table.names.len());
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("read_idx") || !schema.contains("chrom") {
         return Ok(acc);
@@ -1224,8 +1302,8 @@ fn process_pairs_shard_counts(
     min_mapq: u8,
 ) -> Result<HashMap<u64, u64>> {
     let mut counts: HashMap<u64, u64> = HashMap::new();
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("chrom1") || !schema.contains("chrom2") {
         return Ok(counts);
@@ -1375,8 +1453,8 @@ fn process_concat_shard_counts(
     max_order: usize,
 ) -> Result<HashMap<u64, u64>> {
     let mut counts: HashMap<u64, u64> = HashMap::new();
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("read_idx") || !schema.contains("chrom") {
         return Ok(counts);
@@ -1646,8 +1724,8 @@ fn process_pairs_shard_4end(
     inv_decay: f64,
 ) -> Result<HashMap<u64, Pair4End>> {
     let mut map: HashMap<u64, Pair4End> = HashMap::new();
-    let f = File::open(shard).with_context(|| format!("cannot open {}", shard.display()))?;
-    let mut reader = ParquetReader::new(f);
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
     let schema = reader.schema()?.clone();
     if !schema.contains("chrom1")
         || !schema.contains("pos1")
@@ -1789,19 +1867,16 @@ fn run_global_matrix_pairs_4end_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) ->
     } else {
         0.0
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.threads.max(1))
-        .build()?;
-
     let mut total: HashMap<u64, Pair4End> = HashMap::new();
     if let Some(ref pqs) = cfg.pairs_pqs {
         let shards = collect_pqs_shards(pqs, cfg.min_mapq)?;
-        let merged = pool.install(|| -> Result<HashMap<u64, Pair4End>> {
-            shards
-                .par_iter()
-                .map(|sh| process_pairs_shard_4end(sh, &table, cfg.min_mapq, cfg.end_window, inv_decay))
-                .try_reduce(HashMap::new, |a, b| Ok(merge_pair4end_maps(a, b)))
-        })?;
+        let merged = run_shards_scoped(
+            &shards,
+            cfg.threads,
+            HashMap::new,
+            |sh| process_pairs_shard_4end(sh, &table, cfg.min_mapq, cfg.end_window, inv_decay),
+            merge_pair4end_maps,
+        )?;
         total = merge_pair4end_maps(total, merged);
     } else if let Some(ref pf) = cfg.pairs_file {
         let merged = process_pairs_file_4end(pf, &table, cfg.min_mapq, cfg.end_window, inv_decay)?;
@@ -1810,22 +1885,23 @@ fn run_global_matrix_pairs_4end_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) ->
         if cpqs.is_dir() {
             let n_nodes = table.names.len();
             let shards = collect_pqs_shards(cpqs, cfg.min_mapq)?;
-            let merged = pool.install(|| -> Result<ShardAcc> {
-                shards
-                    .par_iter()
-                    .map(|sh| {
-                        process_concat_shard(
-                            sh,
-                            &table,
-                            cfg.min_mapq,
-                            cfg.max_order,
-                            true,
-                            cfg.end_window,
-                            inv_decay,
-                        )
-                    })
-                    .try_reduce(|| ShardAcc::new(n_nodes), |a, b| Ok(a.merge(b)))
-            })?;
+            let merged = run_shards_scoped(
+                &shards,
+                cfg.threads,
+                || ShardAcc::new(n_nodes),
+                |sh| {
+                    process_concat_shard(
+                        sh,
+                        &table,
+                        cfg.min_mapq,
+                        cfg.max_order,
+                        true,
+                        cfg.end_window,
+                        inv_decay,
+                    )
+                },
+                |a, b| a.merge(b),
+            )?;
             for (k, p) in merged.pairs {
                 if p.raw_cnt > 0 {
                     total.insert(
@@ -1876,19 +1952,16 @@ fn run_global_matrix_counts_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) -> Res
         cfg.bipartite_b.as_deref(),
         cfg.same_group.as_deref(),
     )?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.threads.max(1))
-        .build()?;
-
     let mut total: HashMap<u64, u64> = HashMap::new();
     if let Some(ref pqs) = cfg.pairs_pqs {
         let shards = collect_pqs_shards(pqs, cfg.min_mapq)?;
-        let merged = pool.install(|| -> Result<HashMap<u64, u64>> {
-            shards
-                .par_iter()
-                .map(|sh| process_pairs_shard_counts(sh, &table, cfg.min_mapq))
-                .try_reduce(HashMap::new, |a, b| Ok(merge_count_maps(a, b)))
-        })?;
+        let merged = run_shards_scoped(
+            &shards,
+            cfg.threads,
+            HashMap::new,
+            |sh| process_pairs_shard_counts(sh, &table, cfg.min_mapq),
+            merge_count_maps,
+        )?;
         total = merge_count_maps(total, merged);
     } else if let Some(ref pf) = cfg.pairs_file {
         let merged = process_pairs_file_counts(pf, &table, cfg.min_mapq)?;
@@ -1896,12 +1969,13 @@ fn run_global_matrix_counts_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) -> Res
     } else if let Some(ref cpqs) = cfg.concat_pqs {
         if cpqs.is_dir() {
             let shards = collect_pqs_shards(cpqs, cfg.min_mapq)?;
-            let merged = pool.install(|| -> Result<HashMap<u64, u64>> {
-                shards
-                    .par_iter()
-                    .map(|sh| process_concat_shard_counts(sh, &table, cfg.min_mapq, cfg.max_order))
-                    .try_reduce(HashMap::new, |a, b| Ok(merge_count_maps(a, b)))
-            })?;
+            let merged = run_shards_scoped(
+                &shards,
+                cfg.threads,
+                HashMap::new,
+                |sh| process_concat_shard_counts(sh, &table, cfg.min_mapq, cfg.max_order),
+                merge_count_maps,
+            )?;
             total = merge_count_maps(total, merged);
         }
     }
@@ -1954,20 +2028,17 @@ pub fn run_global_matrix(cfg: GlobalMatrixConfig) -> Result<()> {
         0.0
     };
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.threads.max(1))
-        .build()?;
-
     let mut total = ShardAcc::new(n_nodes);
 
     if let Some(ref pqs) = cfg.pairs_pqs {
         let shards = collect_pqs_shards(pqs, cfg.min_mapq)?;
-        let merged = pool.install(|| -> Result<ShardAcc> {
-            shards
-                .par_iter()
-                .map(|sh| process_pairs_shard(sh, &table, cfg.min_mapq, cfg.end_window, inv_decay))
-                .try_reduce(|| ShardAcc::new(n_nodes), |a, b| Ok(a.merge(b)))
-        })?;
+        let merged = run_shards_scoped(
+            &shards,
+            cfg.threads,
+            || ShardAcc::new(n_nodes),
+            |sh| process_pairs_shard(sh, &table, cfg.min_mapq, cfg.end_window, inv_decay),
+            |a, b| a.merge(b),
+        )?;
         total = total.merge(merged);
     } else if let Some(ref pf) = cfg.pairs_file {
         let merged = process_pairs_file(pf, &table, cfg.min_mapq, cfg.end_window, inv_decay)?;
@@ -1978,22 +2049,23 @@ pub fn run_global_matrix(cfg: GlobalMatrixConfig) -> Result<()> {
     if let Some(ref cpqs) = cfg.concat_pqs {
         if cpqs.is_dir() {
             let shards = collect_pqs_shards(cpqs, cfg.min_mapq)?;
-            let merged = pool.install(|| -> Result<ShardAcc> {
-                shards
-                    .par_iter()
-                    .map(|sh| {
-                        process_concat_shard(
-                            sh,
-                            &table,
-                            cfg.min_mapq,
-                            cfg.max_order,
-                            emit_pairs_from_concat,
-                            cfg.end_window,
-                            inv_decay,
-                        )
-                    })
-                    .try_reduce(|| ShardAcc::new(n_nodes), |a, b| Ok(a.merge(b)))
-            })?;
+            let merged = run_shards_scoped(
+                &shards,
+                cfg.threads,
+                || ShardAcc::new(n_nodes),
+                |sh| {
+                    process_concat_shard(
+                        sh,
+                        &table,
+                        cfg.min_mapq,
+                        cfg.max_order,
+                        emit_pairs_from_concat,
+                        cfg.end_window,
+                        inv_decay,
+                    )
+                },
+                |a, b| a.merge(b),
+            )?;
             total = total.merge(merged);
         }
     }

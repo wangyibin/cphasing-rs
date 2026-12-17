@@ -1053,11 +1053,15 @@ impl GraphEngine {
             }
 
             let mut big_mask: usize = 0;
+            let mut barrier_mask: usize = 0;
             let mut can_flip = [false; 6];
             for k in 0..w {
                 let ln = ctg_meta[s + k].len;
                 if ln > backbone_bp {
                     big_mask |= 1usize << k;
+                }
+                if ln > 5_000_000 {
+                    barrier_mask |= 1usize << k;
                 }
                 can_flip[k] = ln <= max_single_flip_bp;
             }
@@ -1179,6 +1183,12 @@ impl GraphEngine {
                 if ((big_mask >> k) & 1) != 0 && (big_mask & ((1usize << k) - 1)) != 0 {
                     continue;
                 }
+                let bit_k = 1usize << k;
+                if (((barrier_mask & bit_k) != 0 || (barrier_mask & 1) != 0) && k != 0)
+                    || (barrier_mask & (bit_k - 1)) != 0
+                {
+                    continue;
+                }
                 let ok_lim = if can_flip[k] { 2 } else { 1 };
                 for ok in 0..ok_lim {
                     let st = k * 2 + ok;
@@ -1211,6 +1221,13 @@ impl GraphEngine {
                             if (mask & req) != req {
                                 continue;
                             }
+                        }
+                        let bit_s = 1usize << step;
+                        if (((barrier_mask & bit_b) != 0 || (barrier_mask & bit_s) != 0)
+                            && bk != step)
+                            || (barrier_mask & (bit_b - 1)) != (barrier_mask & (bit_s - 1))
+                        {
+                            continue;
                         }
                         let nxt_mask = mask | bit_b;
                         let sp_b = 0.15 * (step.abs_diff(bk) as f64);
@@ -2741,6 +2758,48 @@ mod tests {
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].start_s, 0);
         assert_eq!(moves[0].seq, vec![(0, 0), (2, 1), (1, 0), (3, 0)]);
+    }
+
+    #[test]
+    fn test_window_repair_giant_backbone_barrier_blocks_leapfrog() {
+        // Initial order: [0 (500k), 1 (10M giant barrier), 2 (500k), 3 (500k)]
+        // Spurious repeat-hub short_red links try to teleport 0 across the 10M barrier 1
+        // to sit between 2 and 3 (1+ -> 2+, 2+ -> 0-, 0- -> 3+). Barrier must block crossing 1,
+        // while still allowing local flip of 3 on the right side of barrier 1 (2+ -> 3-).
+        let mut eng = make_test_engine(4);
+        eng.raw_adj[h_plus(1) as usize].push((h_plus(2), 1000));
+        eng.short_red_adj[h_plus(1) as usize].push(h_plus(2));
+        eng.raw_adj[h_plus(2) as usize].push((h_minus(0), 1000));
+        eng.short_red_adj[h_plus(2) as usize].push(h_minus(0));
+        eng.raw_adj[h_minus(0) as usize].push((h_plus(3), 1000));
+        eng.short_red_adj[h_minus(0) as usize].push(h_plus(3));
+        // Genuine local flip on the right side of the barrier: 2+ -> 3-
+        eng.raw_adj[h_plus(2) as usize].push((h_minus(3), 1000));
+        eng.short_red_adj[h_plus(2) as usize].push(h_minus(3));
+        eng.sync_state(&[(0, 1), (1, 1), (2, 1), (3, 1)], &[]);
+
+        let make_ctg = |s: u32, len: i64| CtgMeta {
+            len,
+            en_h: [h_plus(s), h_minus(s)],
+            ex_h: [h_plus(s), h_minus(s)],
+            en_e: [(s << 1) as i32, ((s << 1) | 1) as i32],
+            ex_e: [((s << 1) | 1) as i32, (s << 1) as i32],
+        };
+        let task = WindowTask {
+            chr_segs: vec![0, 1, 2, 3],
+            ctgs: vec![
+                make_ctg(0, 500_000),
+                make_ctg(1, 10_000_000),
+                make_ctg(2, 500_000),
+                make_ctg(3, 500_000),
+            ],
+            end_pair_sig: HashMap::new(),
+        };
+
+        let moves = eng.run_window_repair_one(&task, 6, 2_500_000, 2_000_000, false);
+        assert_eq!(moves.len(), 1);
+        // Contig 0 stays at slot 0, barrier 1 stays at slot 1, and local flip of 3 still succeeds!
+        assert_eq!(moves[0].seq, vec![(0, 0), (1, 0), (2, 0), (3, 1)]);
     }
 
     #[test]
