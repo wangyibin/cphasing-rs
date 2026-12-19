@@ -1068,6 +1068,275 @@ fn scan_profile_concat_shard(
     Ok(())
 }
 
+#[inline]
+fn flush_profile_concat_hits_dual(
+    layout: &ProfileLayout,
+    is_fit: bool,
+    hits: &mut Vec<(u32, i64, bool)>,
+    fit_q1: &mut [f64],
+    held_q1: &mut [f64],
+    fit_q0_only: &mut [f64],
+    held_q0_only: &mut [f64],
+) {
+    let m = hits.len();
+    if m < 2 {
+        hits.clear();
+        return;
+    }
+    if m <= 50 {
+        for i in 0..m {
+            let (id1, pos1, q1_1) = hits[i];
+            for j in (i + 1)..m {
+                let (id2, pos2, q1_2) = hits[j];
+                if q1_1 && q1_2 {
+                    record_profile_pair(layout, id1, pos1, id2, pos2, is_fit, fit_q1, held_q1);
+                } else {
+                    record_profile_pair(
+                        layout,
+                        id1,
+                        pos1,
+                        id2,
+                        pos2,
+                        is_fit,
+                        fit_q0_only,
+                        held_q0_only,
+                    );
+                }
+            }
+        }
+    } else {
+        // Guard against O(m^2) q0 repeat explosion while preserving 100% parity with q1-only scans.
+        let mut q1_only: Vec<(u32, i64)> = Vec::new();
+        for &(id, pos, is_q1) in hits.iter() {
+            if is_q1 {
+                q1_only.push((id, pos));
+                if q1_only.len() > 50 {
+                    break;
+                }
+            }
+        }
+        if q1_only.len() >= 2 && q1_only.len() <= 50 {
+            flush_profile_concat_hits(layout, is_fit, &mut q1_only, fit_q1, held_q1);
+        }
+    }
+    hits.clear();
+}
+
+/// Dual-channel single-pass scan of a `concat.pqs/q0` shard: partitions concatemer pairs into
+/// `(fit_q1, held_q1)` (both hits `mapq >= min_mapq`) and `(fit_q0_only, held_q0_only)`
+/// (at least one hit `< min_mapq`). Returns `Ok(false)` if no MAPQ column exists.
+#[allow(clippy::too_many_arguments)]
+fn scan_profile_concat_shard_dual(
+    shard: &Path,
+    layout: &ProfileLayout,
+    min_mapq: u8,
+    fit_q1: &mut [f64],
+    held_q1: &mut [f64],
+    fit_q0_only: &mut [f64],
+    held_q0_only: &mut [f64],
+) -> Result<bool> {
+    let mmap = open_parquet_mmap(shard)?;
+    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
+    let schema = reader.schema()?.clone();
+    if !schema.contains("read_idx")
+        || !schema.contains("chrom")
+        || !schema.contains("start")
+        || !schema.contains("end")
+    {
+        return Ok(true);
+    }
+    let mq_col = if schema.contains("mapping_quality") {
+        Some("mapping_quality")
+    } else if schema.contains("mapq") {
+        Some("mapq")
+    } else {
+        None
+    };
+    let Some(mq_name) = mq_col else {
+        return Ok(false);
+    };
+    let cols = vec![
+        "read_idx".to_string(),
+        "chrom".to_string(),
+        "start".to_string(),
+        "end".to_string(),
+        mq_name.to_string(),
+    ];
+    let df = reader
+        .with_columns(Some(cols))
+        .read_parallel(ParallelStrategy::None)
+        .set_rechunk(true)
+        .finish()?;
+    let nrows = df.height();
+    if nrows == 0 {
+        return Ok(true);
+    }
+    let (chrom, any_c) = ChromLut::from_column(df.column("chrom")?, &layout.seg_name_to_id)?;
+    if !any_c {
+        return Ok(true);
+    }
+    let st_raw = df.column("start")?;
+    let st_cast = prepare_pos_col(st_raw)?;
+    let en_raw = df.column("end")?;
+    let en_cast = prepare_pos_col(en_raw)?;
+    let st = PosI64Slice::from_column(st_cast.as_ref().unwrap_or(st_raw))?;
+    let en = PosI64Slice::from_column(en_cast.as_ref().unwrap_or(en_raw))?;
+    let mc = df.column(mq_name)?;
+    let mq_cast = if !matches!(mc.dtype(), DataType::UInt8) {
+        Some(mc.cast(&DataType::UInt8)?)
+    } else {
+        None
+    };
+    let mq = U8Col::from_column(mq_cast.as_ref().unwrap_or(mc))?;
+
+    let ridx_is_u64 = matches!(
+        df.column("read_idx")?.dtype(),
+        DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
+    );
+    if ridx_is_u64 {
+        let r_raw = df.column("read_idx")?;
+        let r_cast = if !matches!(r_raw.dtype(), DataType::UInt64) {
+            Some(r_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let ridx = r_cast.as_ref().unwrap_or(r_raw).u64()?;
+        let ridx_sl = if ridx.null_count() == 0 {
+            ridx.cont_slice().ok()
+        } else {
+            None
+        };
+        let mut mono = true;
+        let mut prev = 0u64;
+        if let Some(sl) = ridx_sl {
+            for (i, &rv) in sl.iter().enumerate() {
+                if i > 0 && rv < prev {
+                    mono = false;
+                    break;
+                }
+                prev = rv;
+            }
+        } else {
+            for i in 0..nrows {
+                if let Some(rv) = ridx.get(i) {
+                    if i > 0 && rv < prev {
+                        mono = false;
+                        break;
+                    }
+                    prev = rv;
+                }
+            }
+        }
+        if mono {
+            let mut cur_rid = u64::MAX;
+            let mut hits: Vec<(u32, i64, bool)> = Vec::with_capacity(16);
+            for i in 0..nrows {
+                let id = chrom.get_id(i);
+                if id == u32::MAX {
+                    continue;
+                }
+                let (Some(rv), Some(s), Some(e)) = (
+                    ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
+                    st.get(i),
+                    en.get(i),
+                ) else {
+                    continue;
+                };
+                let mid = s + (e - s).max(0) / 2;
+                let is_q1 = mq.get(i) >= min_mapq;
+                if rv != cur_rid {
+                    if hits.len() >= 2 {
+                        flush_profile_concat_hits_dual(
+                            layout,
+                            hash_is_fit_u64(cur_rid),
+                            &mut hits,
+                            fit_q1,
+                            held_q1,
+                            fit_q0_only,
+                            held_q0_only,
+                        );
+                    } else {
+                        hits.clear();
+                    }
+                    cur_rid = rv;
+                }
+                hits.push((id, mid, is_q1));
+            }
+            if hits.len() >= 2 {
+                flush_profile_concat_hits_dual(
+                    layout,
+                    hash_is_fit_u64(cur_rid),
+                    &mut hits,
+                    fit_q1,
+                    held_q1,
+                    fit_q0_only,
+                    held_q0_only,
+                );
+            }
+        } else {
+            let mut by_read: HashMap<u64, Vec<(u32, i64, bool)>> = HashMap::new();
+            for i in 0..nrows {
+                let id = chrom.get_id(i);
+                if id == u32::MAX {
+                    continue;
+                }
+                let (Some(rv), Some(s), Some(e)) = (ridx.get(i), st.get(i), en.get(i)) else {
+                    continue;
+                };
+                by_read
+                    .entry(rv)
+                    .or_default()
+                    .push((id, s + (e - s).max(0) / 2, mq.get(i) >= min_mapq));
+            }
+            for (rv, mut hits) in by_read {
+                flush_profile_concat_hits_dual(
+                    layout,
+                    hash_is_fit_u64(rv),
+                    &mut hits,
+                    fit_q1,
+                    held_q1,
+                    fit_q0_only,
+                    held_q0_only,
+                );
+            }
+        }
+    } else {
+        let r_raw = df.column("read_idx")?;
+        let r_cast = if !matches!(r_raw.dtype(), DataType::String) {
+            Some(r_raw.cast(&DataType::String)?)
+        } else {
+            None
+        };
+        let ridx = r_cast.as_ref().unwrap_or(r_raw).str()?;
+        let mut by_read: HashMap<String, Vec<(u32, i64, bool)>> = HashMap::new();
+        for i in 0..nrows {
+            let id = chrom.get_id(i);
+            if id == u32::MAX {
+                continue;
+            }
+            let (Some(rs), Some(s), Some(e)) = (ridx.get(i), st.get(i), en.get(i)) else {
+                continue;
+            };
+            by_read
+                .entry(rs.to_string())
+                .or_default()
+                .push((id, s + (e - s).max(0) / 2, mq.get(i) >= min_mapq));
+        }
+        for (rs, mut hits) in by_read {
+            flush_profile_concat_hits_dual(
+                layout,
+                hash_is_fit_str(&rs),
+                &mut hits,
+                fit_q1,
+                held_q1,
+                fit_q0_only,
+                held_q0_only,
+            );
+        }
+    }
+    Ok(true)
+}
+
 struct ProfileParams {
     alpha: f64,
     d0: f64,
@@ -1529,6 +1798,132 @@ fn accum_dense_lut_side_fused(
     (s_efn, s_ehn, s_mf_dl, s_mh_dl, s_eff_f, s_eff_h)
 }
 
+/// Return `true` when a macro terminal-arm Stage-B reversal (`>= 10 Mb` on both sides of the cut,
+/// with one end within 2 Mb of a chromosome tip) is opposed by the local 6 Mb near-seam 3C contact
+/// density. This protects Rabl-folded chromosomes whose strong long-range anti-diagonal contacts
+/// would otherwise overwhelm a genuine short-range centromeric seam, while still permitting genuine
+/// broken arms (where the flipped seam has higher density or the current seam is a `q1` desert).
+#[allow(clippy::too_many_arguments)]
+fn macro_terminal_seam_opposes_reversal(
+    ba: usize,
+    bb: usize,
+    sa: f64,
+    eb: f64,
+    tot_len: f64,
+    x: &[f64],
+    bin_order: &[usize],
+    mf0: &[f64],
+    mh0: &[f64],
+    vf0: &[f64],
+    vh0: &[f64],
+    n_b: usize,
+) -> bool {
+    let span_bp = eb - sa;
+    let rest_bp = tot_len - span_bp;
+    let left_term = sa <= 2_000_000.0;
+    let right_term = (tot_len - eb) <= 2_000_000.0;
+    if !(left_term ^ right_term) || span_bp < 10_000_000.0 || rest_bp < 10_000_000.0 {
+        return false;
+    }
+    let w_seam = 6_000_000.0f64;
+    let (cur_lo, cur_hi, new_lo, new_hi, adj_lo, adj_hi) = if left_term {
+        if bb >= n_b || ba >= bb {
+            return false;
+        }
+        let mut c_lo = bb;
+        while c_lo > ba && (eb - x[c_lo - 1]) <= w_seam {
+            c_lo -= 1;
+        }
+        if c_lo >= bb {
+            c_lo = bb - 1;
+        }
+        let mut n_hi = ba;
+        while n_hi < bb && (x[n_hi] - sa) <= w_seam {
+            n_hi += 1;
+        }
+        if n_hi <= ba {
+            n_hi = ba + 1;
+        }
+        let mut a_hi = bb;
+        while a_hi < n_b && (x[a_hi] - eb) <= w_seam {
+            a_hi += 1;
+        }
+        if a_hi <= bb {
+            a_hi = bb + 1;
+        }
+        (c_lo, bb, ba, n_hi, bb, a_hi)
+    } else {
+        if ba == 0 || ba >= bb {
+            return false;
+        }
+        let mut c_hi = ba;
+        while c_hi < bb && (x[c_hi] - sa) <= w_seam {
+            c_hi += 1;
+        }
+        if c_hi <= ba {
+            c_hi = ba + 1;
+        }
+        let mut n_lo = bb;
+        while n_lo > ba && (eb - x[n_lo - 1]) <= w_seam {
+            n_lo -= 1;
+        }
+        if n_lo >= bb {
+            n_lo = bb - 1;
+        }
+        let mut a_lo = ba;
+        while a_lo > 0 && (sa - x[a_lo - 1]) <= w_seam {
+            a_lo -= 1;
+        }
+        if a_lo >= ba {
+            a_lo = ba - 1;
+        }
+        (ba, c_hi, n_lo, bb, a_lo, ba)
+    };
+
+    let win_dens = |i0: usize, i1: usize, j0: usize, j1: usize| -> (f64, f64, f64, f64) {
+        let mut sf = 0.0f64;
+        let mut sh = 0.0f64;
+        let mut vfa = 0.0f64;
+        let mut vha = 0.0f64;
+        let mut vfb = 0.0f64;
+        let mut vhb = 0.0f64;
+        for i in i0..i1 {
+            let bi = bin_order[i];
+            vfa += vf0[bi];
+            vha += vh0[bi];
+            let row = bi * n_b;
+            for j in j0..j1 {
+                let bj = bin_order[j];
+                sf += mf0[row + bj];
+                sh += mh0[row + bj];
+            }
+        }
+        for j in j0..j1 {
+            let bj = bin_order[j];
+            vfb += vf0[bj];
+            vhb += vh0[bj];
+        }
+        let df = if vfa > 0.0 && vfb > 0.0 {
+            sf / (vfa * vfb)
+        } else {
+            0.0
+        };
+        let dh = if vha > 0.0 && vhb > 0.0 {
+            sh / (vha * vhb)
+        } else {
+            0.0
+        };
+        (sf, sh, df, dh)
+    };
+
+    let (sf_cur, sh_cur, df_cur, dh_cur) = win_dens(cur_lo, cur_hi, adj_lo, adj_hi);
+    if sf_cur < 25.0 || sh_cur < 25.0 {
+        return false;
+    }
+    let (_, _, df_new, dh_new) = win_dens(new_lo, new_hi, adj_lo, adj_hi);
+    df_cur >= 1.25 * df_new || dh_cur >= 1.25 * dh_new
+}
+
 /// Exact live re-verification of a candidate Stage-B reversal `[ba..bb)` on the current `x` and
 /// `bin_order` (used before committing additional disjoint local moves in the same scan).
 #[allow(clippy::too_many_arguments)]
@@ -1537,6 +1932,7 @@ fn verify_reversal_live(
     bb: usize,
     sa: f64,
     eb: f64,
+    tot_len: f64,
     x: &[f64],
     bin_order: &[usize],
     mf0: &[f64],
@@ -1660,6 +2056,11 @@ fn verify_reversal_live(
     let lpr = (ll_f / tot_of).min(ll_h / tot_oh);
     let cons = (ll_f / (eff_f + 1e-9)).min(ll_h / (eff_h + 1e-9));
     if sc < p.opt_min_gain || lpr < p.opt_min_ll_per_read || cons < p.opt_min_cons {
+        return false;
+    }
+    if macro_terminal_seam_opposes_reversal(
+        ba, bb, sa, eb, tot_len, x, bin_order, mf0, mh0, vf0, vh0, n_b,
+    ) {
         return false;
     }
     if let Some((mf_q1, mh_q1)) = q1_guard {
@@ -1827,7 +2228,7 @@ fn solve_chr_profile_poisson(
     ctg_ranges: &[(usize, usize, i64)],
     p: &ProfileParams,
 ) -> (Vec<(usize, bool)>, usize, usize, usize) {
-    solve_chr_profile_poisson_with_guard(mf0, mh0, n_b, ctg_ranges, p, None, true, false)
+    solve_chr_profile_poisson_with_guard(mf0, mh0, n_b, ctg_ranges, p, None, true, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2000,9 +2401,10 @@ fn solve_chr_profile_poisson_with_guard(
     let mut eh_n2 = vec![0.0f64; n_b];
 
     // Stage A: Cyclic rotation (symmetric move -> power-law avoids rotated-layout PAVA distortion).
+    // Supports `n_c >= 2` so 2-contig split-arm chromosomes (`[A, B]` -> `[B, A]`) rotate cleanly.
     // When `q1_guard` is active (low-q1 hybrid primary mode), candidate rotations are also checked
     // against `q1` non-contradiction so MAPQ=0 repeats cannot rotate q1-anchored chromosomes.
-    if n_c >= 3 && allow_stage_a {
+    if n_c >= 2 && allow_stage_a {
         let (tot_len, _, _) = build_state(
             &perm,
             &bin_order,
@@ -2529,7 +2931,14 @@ fn solve_chr_profile_poisson_with_guard(
     let mut lut_pair: [[f32; 8]; 512] = [[0.0f32; 8]; 512];
 
     let mut moves_used = 0usize;
-    while moves_used < eff_max_2opt_iters {
+    let mut x_new_or: Vec<f64> = Vec::new();
+    for outer_pass in 0..2usize {
+        let stage_b_cap = if outer_pass == 0 {
+            eff_max_2opt_iters
+        } else {
+            eff_max_2opt_iters.min(moves_used + 8)
+        };
+    while moves_used < stage_b_cap {
         let (tot_len, decay_f, decay_h) = build_state(
             &perm,
             &bin_order,
@@ -2701,22 +3110,48 @@ fn solve_chr_profile_poisson_with_guard(
             if a_act_lo == a_act_hi {
                 return None;
             }
-            let b_lim = if eff_max_span_contigs == 0 {
+            let b_lim = if eff_max_span_contigs == 0 || sa <= 2_000_000.0 {
                 n_c
             } else {
                 n_c.min(a + eff_max_span_contigs)
             };
             let mut local_best: Option<(f64, usize, usize, usize, usize)> = None;
-            for b in a..b_lim {
+            // For terminal arms (starting or ending within 2 Mb of a chromosome tip), allow spans
+            // up to 0.85 * tot_len because flipping a >55% terminal arm (`[rev(A) | B]`) is NOT
+            // topologically equivalent to flipping the shorter complementary arm (`[A | rev(B)]`).
+            // Also ensure the right-terminal arm (`b = n_c - 1`) is evaluated even when `b_lim < n_c`.
+            let max_term_frac = p.max_span_frac.max(0.85);
+            let mut b_idx = a;
+            while b_idx < n_c {
+                let b = b_idx;
+                if b + 1 < b_lim {
+                    b_idx += 1;
+                } else if b_idx + 1 < n_c {
+                    // Jump directly to right-terminal suffix contigs (within 2 Mb of chromosome end)
+                    let mut next_b = b_idx + 1;
+                    while next_b + 1 < n_c && (tot_len - ctg_x[next_b].1) > 2_000_000.0 {
+                        next_b += 1;
+                    }
+                    b_idx = next_b;
+                } else {
+                    b_idx = n_c;
+                }
                 let (bb, eb) = (ctg_b[b].1, ctg_x[b].1);
                 if bb - ba < 2 || (ba == 0 && bb == n_b) {
                     continue;
                 }
-                if a < b && (eb - sa) > p.max_span_frac * tot_len {
-                    break;
+                let span_bp = eb - sa;
+                let is_term_arm = sa <= 2_000_000.0 || (tot_len - eb) <= 2_000_000.0;
+                if a < b {
+                    if span_bp > max_term_frac * tot_len {
+                        break;
+                    }
+                    if !is_term_arm && span_bp > p.max_span_frac * tot_len {
+                        continue;
+                    }
                 }
                 if p.max_span_contigs > 0 && b > a + p.max_span_contigs {
-                    let is_term = a < 8 || (b + 8) >= n_c;
+                    let is_term = is_term_arm || a < 8 || (b + 8) >= n_c;
                     let is_macro = (ctg_x[a].1 - ctg_x[a].0) >= 300_000.0
                         && (ctg_x[b].1 - ctg_x[b].0) >= 300_000.0;
                     if !is_term && !is_macro {
@@ -3040,6 +3475,22 @@ fn solve_chr_profile_poisson_with_guard(
                     Some((bsc, _, _, _, _)) => sc > bsc,
                 };
                 if better {
+                    if macro_terminal_seam_opposes_reversal(
+                        ba,
+                        bb,
+                        sa,
+                        eb,
+                        tot_len,
+                        &x,
+                        &bin_order,
+                        mf0,
+                        mh0,
+                        &vf0,
+                        &vh0,
+                        n_b,
+                    ) {
+                        continue;
+                    }
                     if let Some((mf_q1, mh_q1)) = q1_guard {
                         if q1_contradicts_reversal(
                             ba,
@@ -3073,8 +3524,8 @@ fn solve_chr_profile_poisson_with_guard(
             // so Rayon threads never straggle on terminal chunks.
             let mut a_order: Vec<usize> = (0..n_c).collect();
             a_order.sort_by_key(|&a| {
-                let is_t = a < 8 || (a + 8) >= n_c;
-                let est_b = if eff_max_span_contigs == 0 {
+                let is_t = ctg_x[a].0 <= 2_000_000.0 || a < 8 || (a + 8) >= n_c;
+                let est_b = if eff_max_span_contigs == 0 || ctg_x[a].0 <= 2_000_000.0 {
                     n_c - a
                 } else {
                     (n_c - a).min(eff_max_span_contigs)
@@ -3176,6 +3627,7 @@ fn solve_chr_profile_poisson_with_guard(
                     bb,
                     sa,
                     eb,
+                    tot_len,
                     &x,
                     &bin_order,
                     mf0,
@@ -3214,102 +3666,154 @@ fn solve_chr_profile_poisson_with_guard(
         }
     }
 
-    // Stage C (Optimization 3B): Strictly guarded low-q1 single-contig Or-opt (k = 1)
-    // relocation. Only runs when `allow_stage_c` and `q1_guard` are active, only moves contigs <= 1.5 Mb
-    // with sparse inter-contig q1 contacts (< 40.0), and requires strong both-split empirical PAVA
-    // Profile-Poisson gain + positive full-chromosome LL delta + q1 non-contradiction veto.
-    if allow_stage_c {
-    if let Some((mf_q1, mh_q1)) = q1_guard {
-        if n_c >= 6 {
-            let mut x_new = vec![0.0f64; n_b];
-            for _or_iter in 0..16 {
-                let (tot_len, decay_f, decay_h) = build_state(
-                    &perm,
-                    &bin_order,
-                    true,
-                    &mut ctg_b,
-                    &mut ctg_x,
-                    &mut x,
-                    &mut mf,
-                    &mut mh,
-                    &mut vf,
-                    &mut vh,
-                    &mut log_ff,
-                    &mut ff_mat,
-                    &mut log_fh,
-                    &mut fh_mat,
-                );
+    // Stage C: General Contig-level Or-opt (`k = 1..=3` contiguous contigs, +/- orientation)
+    // relocation under sub-contig binned Profile-Poisson with exact branch-and-bound full-chromosome
+    // symmetric verification.
+    //   - Pure-q1 (`q1_guard.is_none()`) & low-q1 primary hybrid (`q1_guard.is_some() && allow_stage_a`):
+    //     evaluates segments up to `0.45 * tot_len` (no 1.5 Mb cap), with exact `q1` veto in hybrid mode.
+    //   - High-q1 Stage-2 hybrid follow-up (`q1_guard.is_some() && !allow_stage_a`):
+    //     only targets locally q1-sparse segments (`q1_inter < 40` or `< 20%` of hybrid contacts) + `q1` veto
+    //     so Stage 2 repairs q1 blind spots without overriding Stage-1 high-q1 placements.
+    let mut or_moves_pass = 0usize;
+    if allow_stage_c && outer_pass == 0 && n_c >= 3 {
+        let low_q1_only = q1_guard.is_some() && !allow_stage_a;
+        let min_or_a_base: f64 = if q1_guard.is_some() { 80.0 } else { 60.0 };
+        let min_or_cons = p.opt_min_cons.max(0.055);
+        x_new_or.resize(n_b, 0.0);
+        let mut or_iter_done = 0usize;
+        let max_or_iters = 16usize;
+        while or_iter_done < max_or_iters {
+            or_iter_done += 1;
+            let (tot_len, decay_f, decay_h) = build_state(
+                &perm,
+                &bin_order,
+                true,
+                &mut ctg_b,
+                &mut ctg_x,
+                &mut x,
+                &mut mf,
+                &mut mh,
+                &mut vf,
+                &mut vh,
+                &mut log_ff,
+                &mut ff_mat,
+                &mut log_fh,
+                &mut fh_mat,
+            );
 
-                // Precompute per-contig exposure totals, bin -> contig lookup, and baseline
-                // inter-contig expected/observed sums ONCE per iteration.
-                let mut ctg_v = vec![0.0f64; n_c];
-                let mut bin_ctg = vec![0usize; n_b];
-                for ci in 0..n_c {
-                    let (b0, b1) = ctg_b[ci];
-                    let mut vs = 0.0f64;
-                    for b in b0..b1 {
-                        vs += vf[b] + vh[b];
-                        bin_ctg[b] = ci;
-                    }
-                    ctg_v[ci] = vs;
+            let mut ctg_v = vec![0.0f64; n_c];
+            let mut bin_ctg = vec![0usize; n_b];
+            for ci in 0..n_c {
+                let (b0, b1) = ctg_b[ci];
+                let mut vs = 0.0f64;
+                for b in b0..b1 {
+                    vs += vf[b] + vh[b];
+                    bin_ctg[b] = ci;
                 }
-                let mut eo_f0 = vec![0.0f64; n_b];
-                let mut eo_h0 = vec![0.0f64; n_b];
-                let mut oi_f0 = vec![0.0f64; n_b];
-                let mut oi_h0 = vec![0.0f64; n_b];
-                for i in 0..n_b {
-                    if vf[i] <= 0.0 && vh[i] <= 0.0 {
+                ctg_v[ci] = vs;
+            }
+            let mut eo_f0 = vec![0.0f64; n_b];
+            let mut eo_h0 = vec![0.0f64; n_b];
+            let mut oi_f0 = vec![0.0f64; n_b];
+            let mut oi_h0 = vec![0.0f64; n_b];
+            for i in 0..n_b {
+                if vf[i] <= 0.0 && vh[i] <= 0.0 {
+                    continue;
+                }
+                let ci = bin_ctg[i];
+                let row = i * n_b;
+                let mut ef = 0.0f64;
+                let mut eh = 0.0f64;
+                let mut of = 0.0f64;
+                let mut oh = 0.0f64;
+                for j in 0..n_b {
+                    if bin_ctg[j] == ci {
                         continue;
                     }
-                    let ci = bin_ctg[i];
-                    let row = i * n_b;
-                    let mut ef = 0.0f64;
-                    let mut eh = 0.0f64;
-                    let mut of = 0.0f64;
-                    let mut oh = 0.0f64;
-                    for j in 0..n_b {
-                        if bin_ctg[j] == ci {
-                            continue;
-                        }
-                        let vjf = vf[j];
-                        let vjh = vh[j];
-                        if vjf <= 0.0 && vjh <= 0.0 {
-                            continue;
-                        }
-                        ef += ff_mat[row + j] * vjf;
-                        eh += fh_mat[row + j] * vjh;
-                        of += mf[row + j];
-                        oh += mh[row + j];
+                    let vjf = vf[j];
+                    let vjh = vh[j];
+                    if vjf <= 0.0 && vjh <= 0.0 {
+                        continue;
                     }
-                    eo_f0[i] = ef;
-                    eo_h0[i] = eh;
-                    oi_f0[i] = of;
-                    oi_h0[i] = oh;
+                    ef += ff_mat[row + j] * vjf;
+                    eh += fh_mat[row + j] * vjh;
+                    of += mf[row + j];
+                    oh += mh[row + j];
+                }
+                eo_f0[i] = ef;
+                eo_h0[i] = eh;
+                oi_f0[i] = of;
+                oi_h0[i] = oh;
+            }
+
+            let eval_or_seg = |(a, seg_k): (usize, usize)| -> Vec<(f64, usize, usize, usize, bool)> {
+                let mut out_cands = Vec::new();
+                if a + seg_k > n_c || seg_k == 0 || seg_k >= n_c {
+                    return out_cands;
+                }
+                let ba = ctg_b[a].0;
+                let bb = ctg_b[a + seg_k - 1].1;
+                if ba >= bb || (bb - ba) >= n_b {
+                    return out_cands;
+                }
+                let sa = ctg_x[a].0;
+                let ea = ctg_x[a + seg_k - 1].1;
+                let seg_bp = ea - sa;
+                if seg_bp > 0.45 * tot_len {
+                    return out_cands;
                 }
 
-                // Evaluate Step 1 (exact A-side conditional LL) + Step 2 (q1 non-contradiction
-                // veto) per contig `a` (parallelized with Rayon on larger chromosomes).
-                let eval_or_a = |a: usize| -> Vec<(f64, usize, usize, bool)> {
-                    let mut out_cands = Vec::new();
-                    let (orig_ci, _) = perm[a];
-                    let (_, _, clen_a) = ctg_ranges[orig_ci];
-                    if clen_a > 1_500_000 {
-                        return out_cands;
+                // Exact segment-external baseline for `u in ba..bb` (subtracts internal cross-contig
+                // pairs when `seg_k >= 2`, whose distances remain invariant under segment relocation).
+                let span_a = bb - ba;
+                let mut oi_f_seg = vec![0.0f64; span_a];
+                let mut oi_h_seg = vec![0.0f64; span_a];
+                let mut eo_f_seg = vec![0.0f64; span_a];
+                let mut eo_h_seg = vec![0.0f64; span_a];
+                let mut tot_of_a = 0.0f64;
+                let mut tot_oh_a = 0.0f64;
+                if seg_k == 1 {
+                    for ii in 0..span_a {
+                        let u = ba + ii;
+                        oi_f_seg[ii] = oi_f0[u];
+                        oi_h_seg[ii] = oi_h0[u];
+                        eo_f_seg[ii] = eo_f0[u];
+                        eo_h_seg[ii] = eo_h0[u];
+                        tot_of_a += oi_f0[u];
+                        tot_oh_a += oi_h0[u];
                     }
-                    let (ba, bb) = ctg_b[a];
-                    if ba >= bb {
-                        return out_cands;
+                } else {
+                    for ii in 0..span_a {
+                        let u = ba + ii;
+                        let cu = bin_ctg[u];
+                        let row = u * n_b;
+                        let mut of_sub = 0.0f64;
+                        let mut oh_sub = 0.0f64;
+                        let mut ef_sub = 0.0f64;
+                        let mut eh_sub = 0.0f64;
+                        for j in ba..bb {
+                            if bin_ctg[j] == cu {
+                                continue;
+                            }
+                            of_sub += mf[row + j];
+                            oh_sub += mh[row + j];
+                            ef_sub += ff_mat[row + j] * vf[j];
+                            eh_sub += fh_mat[row + j] * vh[j];
+                        }
+                        oi_f_seg[ii] = (oi_f0[u] - of_sub).max(0.0);
+                        oi_h_seg[ii] = (oi_h0[u] - oh_sub).max(0.0);
+                        eo_f_seg[ii] = (eo_f0[u] - ef_sub).max(0.0);
+                        eo_h_seg[ii] = (eo_h0[u] - eh_sub).max(0.0);
+                        tot_of_a += oi_f_seg[ii];
+                        tot_oh_a += oi_h_seg[ii];
                     }
-                    let mut tot_of_a = 0.0f64;
-                    let mut tot_oh_a = 0.0f64;
-                    for i in ba..bb {
-                        tot_of_a += oi_f0[i];
-                        tot_oh_a += oi_h0[i];
-                    }
-                    if tot_of_a < 20.0 || tot_oh_a < 20.0 {
-                        return out_cands;
-                    }
-                    let mut q1_inter = 0.0f64;
+                }
+                if tot_of_a < p.opt_min_pairs || tot_oh_a < p.opt_min_pairs {
+                    return out_cands;
+                }
+
+                let mut q1_inter = 0.0f64;
+                if let Some((mf_q1, mh_q1)) = q1_guard {
                     for i in ba..bb {
                         let bi = bin_order[i];
                         let q1_row = bi * n_b;
@@ -3318,46 +3822,61 @@ fn solve_chr_profile_poisson_with_guard(
                             q1_inter += mf_q1[q1_row + bj] + mh_q1[q1_row + bj];
                         }
                     }
-                    if q1_inter >= 40.0 {
+                    if low_q1_only && q1_inter >= 40.0 && q1_inter >= 0.20 * (tot_of_a + tot_oh_a) {
                         return out_cands;
                     }
+                }
 
-                    // Pick top-4 target contigs by normalized hybrid contact affinity with `a`
-                    let mut scored_c: Vec<(f64, usize)> = Vec::with_capacity(n_c);
-                    for c in 0..n_c {
-                        if c == a || ctg_v[c] <= 0.0 {
+                // Rank external target contigs by normalized contact affinity with segment `a..a+seg_k`
+                let mut scored_c: Vec<(f64, usize)> = Vec::with_capacity(n_c);
+                for c in 0..n_c {
+                    if (c >= a && c < a + seg_k) || ctg_v[c] <= 0.0 {
+                        continue;
+                    }
+                    let (cb0, cb1) = ctg_b[c];
+                    let mut w_ac = 0.0f64;
+                    for i in ba..bb {
+                        let h_row = i * n_b;
+                        for j in cb0..cb1 {
+                            w_ac += mf[h_row + j] + mh[h_row + j];
+                        }
+                    }
+                    if w_ac > 0.0 {
+                        scored_c.push((w_ac / ctg_v[c].max(1.0).sqrt(), c));
+                    }
+                }
+                if scored_c.is_empty() {
+                    return out_cands;
+                }
+                scored_c.sort_by(|x, y| {
+                    y.0.partial_cmp(&x.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| x.1.cmp(&y.1))
+                });
+                let peak_c = scored_c[0].1;
+                let a_is_tip = a == 0 || (a + seg_k) == n_c;
+                let allow_left_tip = a_is_tip || ctg_x[peak_c].0 <= 3_000_000.0;
+                let allow_right_tip = a_is_tip || (tot_len - ctg_x[peak_c].1) <= 3_000_000.0;
+
+                let mut cand_slots: Vec<usize> = Vec::with_capacity(if n_c <= 20 { n_c + 1 } else { 12 });
+                if n_c <= 20 {
+                    for q in 0..=n_c {
+                        if q >= a && q <= a + seg_k {
                             continue;
                         }
-                        let (cb0, cb1) = ctg_b[c];
-                        let mut w_ac = 0.0f64;
-                        for i in ba..bb {
-                            let h_row = i * n_b;
-                            for j in cb0..cb1 {
-                                w_ac += mf[h_row + j] + mh[h_row + j];
-                            }
+                        if q == 0 && !allow_left_tip {
+                            continue;
                         }
-                        if w_ac > 0.0 {
-                            scored_c.push((w_ac / ctg_v[c].max(1.0).sqrt(), c));
+                        if q == n_c && !allow_right_tip {
+                            continue;
                         }
+                        cand_slots.push(q);
                     }
-                    if scored_c.is_empty() {
-                        return out_cands;
-                    }
-                    scored_c.sort_by(|x, y| {
-                        y.0.partial_cmp(&x.0)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| x.1.cmp(&y.1))
-                    });
-                    scored_c.truncate(4);
-                    let peak_c = scored_c[0].1;
-                    let a_is_tip = a == 0 || a + 1 == n_c;
-                    let allow_left_tip = a_is_tip || ctg_x[peak_c].0 <= 2_000_000.0;
-                    let allow_right_tip = a_is_tip || (tot_len - ctg_x[peak_c].1) <= 2_000_000.0;
-
-                    let mut cand_slots: Vec<usize> = Vec::with_capacity(8);
+                } else {
+                    scored_c.truncate(6);
                     for &(_, c) in &scored_c {
                         for q in [c, c + 1] {
-                            if q == a || q == a + 1 {
+                            if q >= a && q <= a + seg_k {
                                 continue;
                             }
                             if q == 0 && !allow_left_tip {
@@ -3371,96 +3890,151 @@ fn solve_chr_profile_poisson_with_guard(
                             }
                         }
                     }
+                }
+                if cand_slots.is_empty() {
+                    return out_cands;
+                }
 
-                    let (sa, ea) = ctg_x[a];
-                    let shift = (ea - sa) + 100.0;
-                    let span_a = bb - ba;
-                    let mut efn1_a = vec![0.0f64; span_a];
-                    let mut ehn1_a = vec![0.0f64; span_a];
-                    let mut q1_efo1 = vec![0.0f64; span_a];
-                    let mut q1_efn1 = vec![0.0f64; span_a];
-                    let mut q1_eho1 = vec![0.0f64; span_a];
-                    let mut q1_ehn1 = vec![0.0f64; span_a];
-                    let mut q1_of1 = vec![0.0f64; span_a];
-                    let mut q1_oh1 = vec![0.0f64; span_a];
+                let min_sc_a = if seg_bp > 3_000_000.0 {
+                    min_or_a_base.max(100.0)
+                } else {
+                    min_or_a_base
+                };
+                let shift = seg_bp + 100.0;
+                let mut efn1_a = vec![0.0f64; span_a];
+                let mut ehn1_a = vec![0.0f64; span_a];
+                let mut q1_efo1 = vec![0.0f64; span_a];
+                let mut q1_efn1 = vec![0.0f64; span_a];
+                let mut q1_eho1 = vec![0.0f64; span_a];
+                let mut q1_ehn1 = vec![0.0f64; span_a];
+                let mut q1_of1 = vec![0.0f64; span_a];
+                let mut q1_oh1 = vec![0.0f64; span_a];
 
-                    for &q in &cand_slots {
-                        let bq = if q == n_c { n_b } else { ctg_b[q].0 };
-                        let sq = if q == n_c { tot_len + 100.0 } else { ctg_x[q].0 };
-                        let shift_lo = if q < a { bq } else { bb };
-                        let shift_hi = if q < a { ba } else { bq };
-                        let shift_delta = if q < a { shift } else { -shift };
-                        let dest_x0 = if q < a { sq } else { sq - shift };
+                for &q in &cand_slots {
+                    let bq = if q == n_c { n_b } else { ctg_b[q].0 };
+                    let sq = if q == n_c { tot_len + 100.0 } else { ctg_x[q].0 };
+                    let shift_lo = if q < a { bq } else { bb };
+                    let shift_hi = if q < a { ba } else { bq };
+                    let shift_delta = if q < a { shift } else { -shift };
+                    let dest_x0 = if q < a { sq } else { sq - shift };
 
-                        for flip_a in [false, true] {
-                            efn1_a.fill(0.0);
-                            ehn1_a.fill(0.0);
-                            let mut sum_mf_dl = 0.0f64;
-                            let mut sum_mh_dl = 0.0f64;
-                            let mut eff_f = 0.0f64;
-                            let mut eff_h = 0.0f64;
-
-                            for ii in 0..span_a {
-                                let u = ba + ii;
-                                let row = u * n_b;
-                                let xu_n = if flip_a {
-                                    dest_x0 + (ea - x[u])
-                                } else {
-                                    dest_x0 + (x[u] - sa)
-                                };
-                                for v in (0..ba).chain(bb..n_b) {
-                                    let vvf = vf[v];
-                                    let vvh = vh[v];
-                                    if vvf <= 0.0 && vvh <= 0.0 {
-                                        continue;
-                                    }
-                                    let xv_n = if v >= shift_lo && v < shift_hi {
-                                        x[v] + shift_delta
-                                    } else {
-                                        x[v]
-                                    };
-                                    let dn = (xu_n - xv_n).abs() + p.d0;
-                                    let ld = fast_ln_f64(dn);
-                                    let (lfn_f, fn_f) = decay_f.eval_from_log(dn, ld);
-                                    let (lfn_h, fn_h) = decay_h.eval_from_log(dn, ld);
-                                    efn1_a[ii] += fn_f * vvf;
-                                    ehn1_a[ii] += fn_h * vvh;
-                                    let mfv = mf[row + v];
-                                    if mfv > 0.0 {
-                                        let dl = lfn_f - log_ff[row + v];
-                                        sum_mf_dl += mfv * dl;
-                                        eff_f += mfv * dl.abs();
-                                    }
-                                    let mhv = mh[row + v];
-                                    if mhv > 0.0 {
-                                        let dl = lfn_h - log_fh[row + v];
-                                        sum_mh_dl += mhv * dl;
-                                        eff_h += mhv * dl.abs();
-                                    }
-                                }
-                            }
-                            let mut pf1 = 0.0f64;
-                            let mut ph1 = 0.0f64;
-                            for ii in 0..span_a {
-                                let u = ba + ii;
-                                if oi_f0[u] > 0.0 && eo_f0[u] > 0.0 && efn1_a[ii] > 0.0 {
-                                    pf1 += oi_f0[u] * (efn1_a[ii] / eo_f0[u]).ln();
-                                }
-                                if oi_h0[u] > 0.0 && eo_h0[u] > 0.0 && ehn1_a[ii] > 0.0 {
-                                    ph1 += oi_h0[u] * (ehn1_a[ii] / eo_h0[u]).ln();
-                                }
-                            }
-                            let ll_f = sum_mf_dl - pf1;
-                            let ll_h = sum_mh_dl - ph1;
-                            let sc_a = ll_f.min(ll_h);
-                            if sc_a < 80.0
-                                || (ll_f / tot_of_a).min(ll_h / tot_oh_a) < 0.015
-                                || (ll_f / (eff_f + 1e-9)).min(ll_h / (eff_h + 1e-9)) < p.opt_min_cons
-                            {
+                    for flip_a in [false, true] {
+                        // Do not duplicate Stage A cyclic rotations (`[A | rest] <-> [rest | A]`)
+                        // or Stage B macro terminal-arm reversals (`[rest | rev(A)] = RC([A | rev(rest)])`):
+                        // Stage A enforces 3-way, 4-corner, cis-seam, and sub-terminal anti-Rabl checks
+                        // (and is intentionally disabled when `!allow_stage_a`), while Stage B enforces
+                        // the 6 Mb near-seam anti-Rabl guard on macro `>= 10 Mb` terminal-arm reversals.
+                        let left_to_right_tip = q > a + seg_k
+                            && sa <= 2_000_000.0
+                            && (if q == n_c {
+                                0.0
+                            } else {
+                                tot_len - ctg_x[q - 1].1
+                            }) <= 2_000_000.0;
+                        let right_to_left_tip =
+                            q < a && (tot_len - ea) <= 2_000_000.0 && sq <= 2_000_000.0;
+                        if left_to_right_tip || right_to_left_tip {
+                            if !flip_a && (seg_bp >= p.min_rot_arm_bp || !allow_stage_a) {
                                 continue;
                             }
+                            if flip_a && seg_bp >= 10_000_000.0 {
+                                let (rest_b0, rest_b1, rest_x0, rest_x1) = if left_to_right_tip {
+                                    (bb, bq, ea, if q == n_c { tot_len } else { ctg_x[q - 1].1 })
+                                } else {
+                                    (bq, ba, sq, ctg_x[a - 1].1)
+                                };
+                                let rest_bp = rest_x1 - rest_x0;
+                                if rest_bp >= 10_000_000.0 {
+                                    let max_term_frac = p.max_span_frac.max(0.85);
+                                    if rest_bp <= max_term_frac * tot_len
+                                        || macro_terminal_seam_opposes_reversal(
+                                            rest_b0,
+                                            rest_b1,
+                                            rest_x0,
+                                            rest_x1,
+                                            tot_len,
+                                            &x,
+                                            &bin_order,
+                                            mf0,
+                                            mh0,
+                                            &vf0,
+                                            &vh0,
+                                            n_b,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        efn1_a.fill(0.0);
+                        ehn1_a.fill(0.0);
+                        let mut sum_mf_dl = 0.0f64;
+                        let mut sum_mh_dl = 0.0f64;
+                        let mut eff_f = 0.0f64;
+                        let mut eff_h = 0.0f64;
 
-                            // 2) q1 non-contradiction veto for Or-opt relocation (exact A-side q1 LL)
+                        for ii in 0..span_a {
+                            let u = ba + ii;
+                            let row = u * n_b;
+                            let xu_n = if flip_a {
+                                dest_x0 + (ea - x[u])
+                            } else {
+                                dest_x0 + (x[u] - sa)
+                            };
+                            for v in (0..ba).chain(bb..n_b) {
+                                let vvf = vf[v];
+                                let vvh = vh[v];
+                                if vvf <= 0.0 && vvh <= 0.0 {
+                                    continue;
+                                }
+                                let xv_n = if v >= shift_lo && v < shift_hi {
+                                    x[v] + shift_delta
+                                } else {
+                                    x[v]
+                                };
+                                let dn = (xu_n - xv_n).abs() + p.d0;
+                                let ld = fast_ln_f64(dn);
+                                let (lfn_f, fn_f) = decay_f.eval_from_log(dn, ld);
+                                let (lfn_h, fn_h) = decay_h.eval_from_log(dn, ld);
+                                efn1_a[ii] += fn_f * vvf;
+                                ehn1_a[ii] += fn_h * vvh;
+                                let mfv = mf[row + v];
+                                if mfv > 0.0 {
+                                    let dl = lfn_f - log_ff[row + v];
+                                    sum_mf_dl += mfv * dl;
+                                    eff_f += mfv * dl.abs();
+                                }
+                                let mhv = mh[row + v];
+                                if mhv > 0.0 {
+                                    let dl = lfn_h - log_fh[row + v];
+                                    sum_mh_dl += mhv * dl;
+                                    eff_h += mhv * dl.abs();
+                                }
+                            }
+                        }
+                        let mut pf1 = 0.0f64;
+                        let mut ph1 = 0.0f64;
+                        for ii in 0..span_a {
+                            if oi_f_seg[ii] > 0.0 && eo_f_seg[ii] > 0.0 && efn1_a[ii] > 0.0 {
+                                pf1 += oi_f_seg[ii] * (efn1_a[ii] / eo_f_seg[ii]).ln();
+                            }
+                            if oi_h_seg[ii] > 0.0 && eo_h_seg[ii] > 0.0 && ehn1_a[ii] > 0.0 {
+                                ph1 += oi_h_seg[ii] * (ehn1_a[ii] / eo_h_seg[ii]).ln();
+                            }
+                        }
+                        let ll_f = sum_mf_dl - pf1;
+                        let ll_h = sum_mh_dl - ph1;
+                        let sc_a = ll_f.min(ll_h);
+                        if sc_a < min_sc_a
+                            || (ll_f / tot_of_a).min(ll_h / tot_oh_a) < 0.015
+                            || (ll_f / (eff_f + 1e-9)).min(ll_h / (eff_h + 1e-9)) < min_or_cons
+                        {
+                            continue;
+                        }
+
+                        // q1 non-contradiction veto in hybrid mode
+                        if let Some((mf_q1, mh_q1)) = q1_guard {
                             if q1_inter >= 10.0 {
                                 q1_efo1.fill(0.0);
                                 q1_efn1.fill(0.0);
@@ -3539,56 +4113,59 @@ fn solve_chr_profile_poisson_with_guard(
                                     continue;
                                 }
                             }
-
-                            out_cands.push((sc_a, a, q, flip_a));
                         }
-                    }
-                    out_cands
-                };
 
-                let mut cands: Vec<(f64, usize, usize, bool)> = if n_c >= 16 {
-                    (0..n_c)
-                        .into_par_iter()
-                        .flat_map_iter(eval_or_a)
-                        .collect()
+                        out_cands.push((sc_a, a, seg_k, q, flip_a));
+                    }
+                }
+                out_cands
+            };
+
+            let run_or_tasks = |tasks: Vec<(usize, usize)>| -> Vec<(f64, usize, usize, usize, bool)> {
+                if tasks.len() >= 16 {
+                    tasks.into_par_iter().flat_map_iter(eval_or_seg).collect()
                 } else {
-                    (0..n_c).flat_map(eval_or_a).collect()
-                };
+                    tasks.into_iter().flat_map(eval_or_seg).collect()
+                }
+            };
+
+            // Search k=1..=3 together for small/medium chromosomes (<= 48 contigs); on larger
+            // fragmented chromosomes, search & verify k=1 first and fall back to k=2..=3 whenever
+            // no k=1 move passes exact full-chromosome verification.
+            let mut en_f = vec![0.0f64; n_b];
+            let mut en_h = vec![0.0f64; n_b];
+            let mut verify_cands = |cands: &mut Vec<(f64, usize, usize, usize, bool)>|
+                -> Option<(f64, usize, usize, usize, bool)> {
                 if cands.is_empty() {
-                    break;
+                    return None;
                 }
                 cands.sort_by(|x, y| {
                     y.0.partial_cmp(&x.0)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| (x.1, x.2, x.3).cmp(&(y.1, y.2, y.3)))
+                        .then_with(|| (x.1, x.2, x.3, x.4).cmp(&(y.1, y.2, y.3, y.4)))
                 });
-
-                // 3) Exact branch-and-bound incremental full-chromosome inter-contig Profile-Poisson
-                // check: because `sc = sc_a.min(sc_full) <= sc_a`, stopping once `sc_a <= bsc`
-                // guarantees the exact same global winner while evaluating only the top candidate(s),
-                // and updating only the 3 cross-blocks whose pairwise distance changed (`A vs rest`,
-                // `L vs M`, `M vs R`) eliminates all unchanged `(L,L)/(M,M)/(R,R)/(L,R)` pairs.
-                let mut best_move: Option<(f64, usize, usize, bool)> = None;
-                let mut en_f = vec![0.0f64; n_b];
-                let mut en_h = vec![0.0f64; n_b];
-                for &(sc_a, a, q, flip_a) in &cands {
-                    if let Some((bsc, _, _, _)) = best_move {
+                let mut best_move: Option<(f64, usize, usize, usize, bool)> = None;
+                for &(sc_a, a, seg_k, q, flip_a) in cands.iter() {
+                    if let Some((bsc, _, _, _, _)) = best_move {
                         if sc_a <= bsc {
                             break;
                         }
                     }
-                    let (ba, bb) = ctg_b[a];
-                    let (sa, ea) = ctg_x[a];
-                    let shift = (ea - sa) + 100.0;
+                    let ba = ctg_b[a].0;
+                    let bb = ctg_b[a + seg_k - 1].1;
+                    let sa = ctg_x[a].0;
+                    let ea = ctg_x[a + seg_k - 1].1;
+                    let seg_bp = ea - sa;
+                    let shift = seg_bp + 100.0;
                     let bq = if q == n_c { n_b } else { ctg_b[q].0 };
                     let sq = if q == n_c { tot_len + 100.0 } else { ctg_x[q].0 };
-                    x_new.copy_from_slice(&x);
+                    x_new_or.copy_from_slice(&x);
                     let (l_rng, m_rng, r_rng) = if q < a {
                         for i in bq..ba {
-                            x_new[i] = x[i] + shift;
+                            x_new_or[i] = x[i] + shift;
                         }
                         for i in ba..bb {
-                            x_new[i] = if flip_a {
+                            x_new_or[i] = if flip_a {
                                 sq + (ea - x[i])
                             } else {
                                 sq + (x[i] - sa)
@@ -3597,11 +4174,11 @@ fn solve_chr_profile_poisson_with_guard(
                         (0..bq, bq..ba, bb..n_b)
                     } else {
                         for i in bb..bq {
-                            x_new[i] = x[i] - shift;
+                            x_new_or[i] = x[i] - shift;
                         }
                         let dest_x0 = sq - shift;
                         for i in ba..bb {
-                            x_new[i] = if flip_a {
+                            x_new_or[i] = if flip_a {
                                 dest_x0 + (ea - x[i])
                             } else {
                                 dest_x0 + (x[i] - sa)
@@ -3614,6 +4191,8 @@ fn solve_chr_profile_poisson_with_guard(
                     en_h.copy_from_slice(&eo_h0);
                     let mut full_smf = 0.0f64;
                     let mut full_smh = 0.0f64;
+                    let mut full_eff_f = 0.0f64;
+                    let mut full_eff_h = 0.0f64;
 
                     let mut accum_changed = |i: usize, j: usize| {
                         let vif = vf[i];
@@ -3624,7 +4203,7 @@ fn solve_chr_profile_poisson_with_guard(
                             return;
                         }
                         let idx = i * n_b + j;
-                        let dn = (x_new[i] - x_new[j]).abs() + p.d0;
+                        let dn = (x_new_or[i] - x_new_or[j]).abs() + p.d0;
                         let ld = fast_ln_f64(dn);
                         let (lfn_f, fn_f) = decay_f.eval_from_log(dn, ld);
                         let (lfn_h, fn_h) = decay_h.eval_from_log(dn, ld);
@@ -3636,11 +4215,15 @@ fn solve_chr_profile_poisson_with_guard(
                         en_h[j] += df_h * vih;
                         let mfv = mf[idx];
                         if mfv > 0.0 {
-                            full_smf += mfv * (lfn_f - log_ff[idx]);
+                            let dl = lfn_f - log_ff[idx];
+                            full_smf += mfv * dl;
+                            full_eff_f += mfv * dl.abs();
                         }
                         let mhv = mh[idx];
                         if mhv > 0.0 {
-                            full_smh += mhv * (lfn_h - log_fh[idx]);
+                            let dl = lfn_h - log_fh[idx];
+                            full_smh += mhv * dl;
+                            full_eff_h += mhv * dl.abs();
                         }
                     };
 
@@ -3673,41 +4256,79 @@ fn solve_chr_profile_poisson_with_guard(
                     let full_ll_f = full_smf - 0.5 * full_pf;
                     let full_ll_h = full_smh - 0.5 * full_ph;
                     let sc_full = full_ll_f.min(full_ll_h);
-                    if sc_full < 40.0 {
+                    let min_full_gain = if seg_bp > 3_000_000.0 { 80.0 } else { 40.0 };
+                    if sc_full < min_full_gain {
                         continue;
                     }
+                    if seg_bp > 3_000_000.0 {
+                        let full_cons = (full_ll_f / (full_eff_f + 1e-9)).min(full_ll_h / (full_eff_h + 1e-9));
+                        if full_cons < 0.04 {
+                            continue;
+                        }
+                    }
                     let sc = sc_a.min(sc_full);
-                    if let Some((bsc, _, _, _)) = best_move {
+                    if let Some((bsc, _, _, _, _)) = best_move {
                         if sc <= bsc {
                             continue;
                         }
                     }
-                    best_move = Some((sc, a, q, flip_a));
+                    best_move = Some((sc, a, seg_k, q, flip_a));
                 }
+                best_move
+            };
 
-                let Some((_, a_b, q_b, flip_b)) = best_move else {
-                    break;
-                };
-                let (ba_b, bb_b) = ctg_b[a_b];
-                let bq_b = if q_b == n_c { n_b } else { ctg_b[q_b].0 };
-                let mut item = perm.remove(a_b);
-                item.1 ^= flip_b;
-                let dst_p = if q_b > a_b { q_b - 1 } else { q_b };
-                perm.insert(dst_p, item);
-
-                let mut seg_bins: Vec<usize> = bin_order.drain(ba_b..bb_b).collect();
-                if flip_b {
-                    seg_bins.reverse();
+            let mut seg_tasks: Vec<(usize, usize)> = Vec::new();
+            let max_k_now = if n_c <= 48 { 3usize.min(n_c - 1) } else { 1usize };
+            for seg_k in 1..=max_k_now {
+                for a in 0..=(n_c - seg_k) {
+                    seg_tasks.push((a, seg_k));
                 }
-                let dst_b = if q_b > a_b {
-                    bq_b - (bb_b - ba_b)
-                } else {
-                    bq_b
-                };
-                bin_order.splice(dst_b..dst_b, seg_bins);
-                n_revs += 1;
             }
+            let mut cands = run_or_tasks(seg_tasks);
+            let mut best_move = verify_cands(&mut cands);
+            if best_move.is_none() && n_c > 48 {
+                let mut multi_tasks: Vec<(usize, usize)> = Vec::new();
+                for seg_k in 2..=3usize.min(n_c - 1) {
+                    for a in 0..=(n_c - seg_k) {
+                        multi_tasks.push((a, seg_k));
+                    }
+                }
+                let mut multi_cands = run_or_tasks(multi_tasks);
+                best_move = verify_cands(&mut multi_cands);
+            }
+
+            let Some((_, a_b, k_b, q_b, flip_b)) = best_move else {
+                break;
+            };
+            let ba_b = ctg_b[a_b].0;
+            let bb_b = ctg_b[a_b + k_b - 1].1;
+            let bq_b = if q_b == n_c { n_b } else { ctg_b[q_b].0 };
+            let mut seg_perm: Vec<(usize, bool)> = perm.drain(a_b..(a_b + k_b)).collect();
+            if flip_b {
+                seg_perm.reverse();
+                for item in &mut seg_perm {
+                    item.1 = !item.1;
+                }
+            }
+            let dst_p = if q_b > a_b { q_b - k_b } else { q_b };
+            perm.splice(dst_p..dst_p, seg_perm);
+
+            let mut seg_bins: Vec<usize> = bin_order.drain(ba_b..bb_b).collect();
+            if flip_b {
+                seg_bins.reverse();
+            }
+            let dst_b = if q_b > a_b {
+                bq_b - (bb_b - ba_b)
+            } else {
+                bq_b
+            };
+            bin_order.splice(dst_b..dst_b, seg_bins);
+            n_revs += 1;
+            or_moves_pass += 1;
         }
+    }
+    if or_moves_pass == 0 {
+        break;
     }
     }
 
@@ -3881,11 +4502,7 @@ pub fn run_profile_3c(
     };
 
     let total_tri = layout.total_tri;
-    let q0_shards = if !is_concat
-        && min_mapq >= 1
-        && q0_weight > 0.0
-        && src_dir.join("q0").is_dir()
-    {
+    let q0_shards = if min_mapq >= 1 && q0_weight > 0.0 && src_dir.join("q0").is_dir() {
         collect_shards(&src_dir.join("q0"))?
     } else {
         Vec::new()
@@ -3905,7 +4522,11 @@ pub fn run_profile_3c(
                 )
             },
             |(f1, h1, f0, h0, ok_mq), sh| -> Result<()> {
-                let has_mq = scan_profile_shard_dual(sh, &layout, min_mapq, f1, h1, f0, h0)?;
+                let has_mq = if is_concat {
+                    scan_profile_concat_shard_dual(sh, &layout, min_mapq, f1, h1, f0, h0)?
+                } else {
+                    scan_profile_shard_dual(sh, &layout, min_mapq, f1, h1, f0, h0)?
+                };
                 *ok_mq = *ok_mq && has_mq;
                 Ok(())
             },
@@ -3943,7 +4564,13 @@ pub fn run_profile_3c(
                 &shards,
                 threads,
                 || (vec![0.0f64; total_tri], vec![0.0f64; total_tri]),
-                |(ft, ht), sh| scan_profile_shard(sh, &layout, ft, ht),
+                |(ft, ht), sh| {
+                    if is_concat {
+                        scan_profile_concat_shard(sh, &layout, min_mapq, ft, ht)
+                    } else {
+                        scan_profile_shard(sh, &layout, ft, ht)
+                    }
+                },
                 |(mut f1, mut h1), (f2, h2)| {
                     for (a, b) in f1.iter_mut().zip(f2.iter()) {
                         *a += *b;
@@ -5458,5 +6085,149 @@ mod tests {
             assert_eq!(perm[a], (b, true), "inversion at ({a},{b}) not recovered: {:?}", &perm[a..=b]);
             assert_eq!(perm[b], (a, true), "inversion at ({a},{b}) not recovered: {:?}", &perm[a..=b]);
         }
+    }
+
+    #[test]
+    fn stage_a_rotates_two_contig_split_arm_chromosome() {
+        // 2-contig chromosome: 40 Mb (20 bins) + 20 Mb (10 bins) cyclically rotated `[A, B]`
+        // where true order is `[B, A]` (mirrors POJ `Chr01g6`).
+        let ctg_ranges = vec![(0usize, 20usize, 40_000_000i64), (20usize, 30usize, 20_000_000i64)];
+        let n_b = 30usize;
+        let mut x_true = vec![0.0f64; n_b];
+        // True positions: contig 1 (bins 20..30) at 0..20 Mb, contig 0 (bins 0..20) at 20..60 Mb
+        for b in 20..30 {
+            x_true[b] = (b - 20) as f64 * 2_000_000.0 + 1_000_000.0;
+        }
+        for b in 0..20 {
+            x_true[b] = 20_000_000.0 + b as f64 * 2_000_000.0 + 1_000_000.0;
+        }
+        let (mf, mh) = synth_contact_mat(&x_true, 1.0, 100_000.0, 4e8);
+        let params = ProfileParams::default();
+        let (perm, nr, _nf, _nrev) = solve_chr_profile_poisson(&mf, &mh, n_b, &ctg_ranges, &params);
+        assert_eq!(nr, 1, "2-contig split-arm chromosome must rotate cleanly: perm={perm:?}");
+        assert_eq!(perm, vec![(1, false), (0, false)], "unexpected 2-contig perm: {perm:?}");
+    }
+
+    #[test]
+    fn stage_c_relocates_misplaced_and_inverted_large_and_multi_contig_segments() {
+        let params = ProfileParams::default();
+
+        // Case 1: 6-contig 75 Mb chromosome where a large 15 Mb interior contig (`ctg 2` in true order)
+        // is misplaced AND inverted at the tail (initial order: [0, 1, 3, 4, 5, 2_rev], mirroring Chr06g11).
+        let true_lens = [10_000_000i64, 15_000_000, 15_000_000, 15_000_000, 10_000_000, 10_000_000];
+        let true_nb = [5usize, 8, 8, 8, 5, 5];
+        let init_order = [(0usize, false), (1, false), (3, false), (4, false), (5, false), (2, true)];
+        let mut true_starts = [0.0f64; 6];
+        let mut cur = 0.0f64;
+        for i in 0..6 {
+            true_starts[i] = cur;
+            cur += true_lens[i] as f64;
+        }
+        let mut ctg_ranges = Vec::new();
+        let mut x_true = Vec::new();
+        let mut b_off = 0usize;
+        for &(ci, is_rev) in &init_order {
+            let nb = true_nb[ci];
+            let clen = true_lens[ci];
+            let bsize = clen as f64 / nb as f64;
+            ctg_ranges.push((b_off, b_off + nb, clen));
+            for t in 0..nb {
+                let idx_t = if is_rev { nb - 1 - t } else { t };
+                x_true.push(true_starts[ci] + (idx_t as f64 + 0.5) * bsize);
+            }
+            b_off += nb;
+        }
+        let (mf1, mh1) = synth_contact_mat(&x_true, 1.0, 100_000.0, 4e7);
+        let (perm1, _nr1, _nf1, nrev1) = solve_chr_profile_poisson(&mf1, &mh1, b_off, &ctg_ranges, &params);
+        let decoded1: Vec<(usize, bool)> = perm1
+            .iter()
+            .map(|&(p_idx, flp)| {
+                let (orig, r0) = init_order[p_idx];
+                (orig, r0 ^ flp)
+            })
+            .collect();
+        let expected_fwd: Vec<(usize, bool)> = (0..6).map(|i| (i, false)).collect();
+        let expected_rev: Vec<(usize, bool)> = (0..6).rev().map(|i| (i, true)).collect();
+        assert!(
+            nrev1 >= 1 && (decoded1 == expected_fwd || decoded1 == expected_rev),
+            "Case 1 large misplaced+inverted 15 Mb contig failed: decoded={decoded1:?}, nrev={nrev1}"
+        );
+
+        // Case 2: 8-contig 80 Mb chromosome where a 2-contig block (true [2, 3], 10 Mb total)
+        // is misplaced AND inverted at the tail: init = [0, 1, 4, 5, 6, 7, 3_rev, 2_rev].
+        let true_lens2 = [12_000_000i64, 12_000_000, 5_000_000, 5_000_000, 12_000_000, 12_000_000, 11_000_000, 11_000_000];
+        let true_nb2 = [6usize, 6, 4, 4, 6, 6, 6, 6];
+        let init_order2 = [
+            (0usize, false),
+            (1, false),
+            (4, false),
+            (5, false),
+            (6, false),
+            (7, false),
+            (3, true),
+            (2, true),
+        ];
+        let mut true_starts2 = [0.0f64; 8];
+        let mut cur2 = 0.0f64;
+        for i in 0..8 {
+            true_starts2[i] = cur2;
+            cur2 += true_lens2[i] as f64;
+        }
+        let mut ctg_ranges2 = Vec::new();
+        let mut x_true2 = Vec::new();
+        let mut b_off2 = 0usize;
+        for &(ci, is_rev) in &init_order2 {
+            let nb = true_nb2[ci];
+            let clen = true_lens2[ci];
+            let bsize = clen as f64 / nb as f64;
+            ctg_ranges2.push((b_off2, b_off2 + nb, clen));
+            for t in 0..nb {
+                let idx_t = if is_rev { nb - 1 - t } else { t };
+                x_true2.push(true_starts2[ci] + (idx_t as f64 + 0.5) * bsize);
+            }
+            b_off2 += nb;
+        }
+        let (mf2, mh2) = synth_contact_mat(&x_true2, 1.0, 100_000.0, 4e7);
+        let (perm2, _nr2, _nf2, nrev2) = solve_chr_profile_poisson(&mf2, &mh2, b_off2, &ctg_ranges2, &params);
+        let decoded2: Vec<(usize, bool)> = perm2
+            .iter()
+            .map(|&(p_idx, flp)| {
+                let (orig, r0) = init_order2[p_idx];
+                (orig, r0 ^ flp)
+            })
+            .collect();
+        let exp2_fwd: Vec<(usize, bool)> = (0..8).map(|i| (i, false)).collect();
+        let exp2_rev: Vec<(usize, bool)> = (0..8).rev().map(|i| (i, true)).collect();
+        assert!(
+            nrev2 >= 1 && (decoded2 == exp2_fwd || decoded2 == exp2_rev),
+            "Case 2 multi-contig k=2 misplaced+inverted block failed: decoded={decoded2:?}, nrev={nrev2}"
+        );
+
+        // Case 3: Stage C must NOT bypass Stage A's anti-Rabl guards via unflipped tip-to-opposite-tip
+        // cyclic rotation on a correctly ordered 3-contig `[16 Mb | 24 Mb | 20 Mb]` chromosome with
+        // pericentromeric contact depletion + outer-2 Mb Rabl telomere contact enrichment.
+        let ctg_r3 = vec![(0usize, 8usize, 16_000_000i64), (8, 20, 24_000_000), (20, 30, 20_000_000)];
+        let n_b3 = 30usize;
+        let x3: Vec<f64> = (0..n_b3).map(|b| b as f64 * 2_000_000.0 + 1_000_000.0).collect();
+        let (mut mf3, mut mh3) = synth_contact_mat(&x3, 1.0, 100_000.0, 4e7);
+        // Suppress pericentromeric seam [7..=9] and enrich outer-2 Mb Rabl telomere corner (bin 0 <-> bin 29)
+        for i in 0..8 {
+            for j in 8..12 {
+                mf3[i * n_b3 + j] *= 0.1;
+                mf3[j * n_b3 + i] *= 0.1;
+                mh3[i * n_b3 + j] *= 0.1;
+                mh3[j * n_b3 + i] *= 0.1;
+            }
+        }
+        mf3[0 * n_b3 + 29] += 600.0;
+        mf3[29 * n_b3 + 0] += 600.0;
+        mh3[0 * n_b3 + 29] += 600.0;
+        mh3[29 * n_b3 + 0] += 600.0;
+        let (perm3, nr3, nf3, nrev3) = solve_chr_profile_poisson(&mf3, &mh3, n_b3, &ctg_r3, &params);
+        assert_eq!(
+            (nr3, nf3, nrev3, perm3.as_slice()),
+            (0, 0, 0, &[(0, false), (1, false), (2, false)][..]),
+            "Stage C must not bypass Stage A anti-Rabl guard on [16|24|20] Mb: perm={perm3:?}"
+        );
     }
 }
