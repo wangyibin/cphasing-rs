@@ -5,6 +5,7 @@ pub mod evidence;
 pub mod gap_graph;
 pub mod gap_pairs;
 pub mod global_matrix;
+pub mod pqs_fast;
 pub mod scaffold_order;
 pub mod stage3;
 pub mod strand_vote;
@@ -164,6 +165,8 @@ pub fn dispatch(command: TopoEngineCommands) -> Result<()> {
             bipartite_b,
             same_group,
             counts_bin,
+            counts_bin_q1,
+            q1_min_mapq,
             pairs_4end_bin,
             threads,
         } => global_matrix::run_global_matrix(global_matrix::GlobalMatrixConfig {
@@ -182,6 +185,8 @@ pub fn dispatch(command: TopoEngineCommands) -> Result<()> {
             bipartite_b,
             same_group,
             counts_bin,
+            counts_bin_q1,
+            q1_min_mapq,
             pairs_4end_bin,
             threads: threads.max(1),
         }),

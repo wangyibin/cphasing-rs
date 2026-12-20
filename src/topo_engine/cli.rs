@@ -156,6 +156,10 @@ pub enum TopoEngineCommands {
         #[arg(long)]
         counts_bin: Option<PathBuf>,
         #[arg(long)]
+        counts_bin_q1: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        q1_min_mapq: u8,
+        #[arg(long)]
         pairs_4end_bin: Option<PathBuf>,
         #[arg(short, long, default_value_t = 8)]
         threads: usize,
@@ -375,6 +379,8 @@ mod tests {
                 bipartite_b: None,
                 same_group: None,
                 counts_bin: None,
+                counts_bin_q1: None,
+                q1_min_mapq: 1,
                 pairs_4end_bin: None,
                 threads: 8,
             }

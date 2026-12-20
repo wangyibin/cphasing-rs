@@ -205,7 +205,50 @@ fn topo_engine_cli_parses_all_nine_subcommands() {
             bipartite_b: None,
             same_group: Some(PathBuf::from("g.tsv")),
             counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
             pairs_4end_bin: Some(PathBuf::from("p4.bin")),
+            threads: 8,
+        }
+    );
+
+    assert_eq!(
+        parse_topo_engine(&[
+            "global-matrix",
+            "--contigs",
+            "c.tsv",
+            "--out-pairs",
+            "p.tsv",
+            "--out-nodes",
+            "n.tsv",
+            "--counts-bin",
+            "q0.bin",
+            "--counts-bin-q1",
+            "q1.bin",
+            "--q1-min-mapq",
+            "2",
+            "--min-mapq",
+            "0",
+        ]),
+        TopoEngineCommands::GlobalMatrix {
+            contigs: PathBuf::from("c.tsv"),
+            pairs_pqs: None,
+            pairs_file: None,
+            concat_pqs: None,
+            min_mapq: 0,
+            end_window: 500_000,
+            decay_scale: 250_000.0,
+            max_order: 16,
+            min_count: 1,
+            out_pairs: PathBuf::from("p.tsv"),
+            out_nodes: PathBuf::from("n.tsv"),
+            bipartite_a: None,
+            bipartite_b: None,
+            same_group: None,
+            counts_bin: Some(PathBuf::from("q0.bin")),
+            counts_bin_q1: Some(PathBuf::from("q1.bin")),
+            q1_min_mapq: 2,
+            pairs_4end_bin: None,
             threads: 8,
         }
     );
@@ -1041,4 +1084,261 @@ fn agp2fasta_plain_fai_variable_width_and_gzip_parity() {
         String::from_utf8_lossy(&res_gz_fai.stderr)
     );
     assert_eq!(fs::read_to_string(&gz_with_fai_out).unwrap(), expected);
+}
+
+#[test]
+fn topo_engine_p0_multi_rg_pqs_dual_counts_4end_and_profile3c_parity() {
+    use polars::prelude::*;
+
+    let dir = test_tempdir();
+    let q0_dir = dir.path().join("p.pairs.pqs").join("q0");
+    fs::create_dir_all(&q0_dir).unwrap();
+    let cs = dir.path().join("c.contigsizes");
+    let set_a = dir.path().join("a.txt");
+    let set_b = dir.path().join("b.txt");
+    let pf = dir.path().join("all.pairs");
+    fs::write(
+        &cs,
+        "u0\t100000\nu1\t100000\nu2\t100000\nu3\t100000\nu4\t100000\n",
+    )
+    .unwrap();
+    fs::write(&set_a, "u0\nu3\n").unwrap();
+    fs::write(&set_b, "u1\nu2\n").unwrap();
+
+    // 3 row groups (row_group_size=40) with Categorical chrom1/chrom2 & full statistics:
+    // RG0: u0-u0 pure self (footer-pruned in counts/4end, intra-chr in profile3c)
+    // RG1: u0->u1 (25: 15 q0 + 10 q1), u0->u2 (15: 5 q0 + 10 q1)
+    // RG2: u2->u0 (20: 8 q0 + 12 q1, reversed order id1>id2), u3->u1 (10 q0), u4->u4 (10 inactive)
+    let mut c1s: Vec<&str> = Vec::new();
+    let mut p1s: Vec<u32> = Vec::new();
+    let mut c2s: Vec<&str> = Vec::new();
+    let mut p2s: Vec<u32> = Vec::new();
+    let mut mqs: Vec<u8> = Vec::new();
+    let mut tsv_lines = String::new();
+    let mut rid = 0usize;
+    let mut push = |a: &'static str, pa: u32, b: &'static str, pb: u32, mq: u8| {
+        c1s.push(a);
+        p1s.push(pa);
+        c2s.push(b);
+        p2s.push(pb);
+        mqs.push(mq);
+        tsv_lines.push_str(&format!("r{rid}\t{a}\t{pa}\t{b}\t{pb}\t+\t-\t{mq}\t{mq}\n"));
+        rid += 1;
+    };
+    for k in 0..40u32 {
+        push("u0", 1000 + k * 10, "u0", 5000 + k * 10, 60);
+    }
+    for k in 0..25u32 {
+        push("u0", 2000 + k * 10, "u1", 92000 - k * 10, if k < 15 { 0 } else { 30 });
+    }
+    for k in 0..15u32 {
+        push("u0", 91000 + k * 10, "u2", 3000 + k * 10, if k < 5 { 0 } else { 40 });
+    }
+    for k in 0..20u32 {
+        push("u2", 4000 + k * 10, "u0", 88000 + k * 10, if k < 8 { 0 } else { 50 });
+    }
+    for k in 0..10u32 {
+        push("u3", 1000 + k * 10, "u1", 2000 + k * 10, 0);
+    }
+    for k in 0..10u32 {
+        push("u4", 1000 + k * 10, "u4", 2000 + k * 10, 60);
+    }
+    fs::write(&pf, &tsv_lines).unwrap();
+
+    let mut df = df!(
+        "chrom1" => Series::new("chrom1".into(), &c1s)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap(),
+        "pos1" => &p1s,
+        "chrom2" => Series::new("chrom2".into(), &c2s)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap(),
+        "pos2" => &p2s,
+        "mapq" => &mqs,
+    )
+    .unwrap();
+    ParquetWriter::new(fs::File::create(q0_dir.join("0.parquet")).unwrap())
+        .with_row_group_size(Some(40))
+        .with_statistics(StatisticsOptions::full())
+        .finish(&mut df)
+        .unwrap();
+
+    let footer = cphasing::topo_engine::pqs_fast::ShardFooter::open(&q0_dir.join("0.parquet"))
+        .expect("open ShardFooter");
+    assert_eq!(footer.num_row_groups(), 3);
+
+    // 1. Dual counts-bin from PQS vs TSV reference
+    let pqs_q0 = dir.path().join("pqs_q0.bin");
+    let pqs_q1 = dir.path().join("pqs_q1.bin");
+    let tsv_q0 = dir.path().join("tsv_q0.bin");
+    let tsv_q1 = dir.path().join("tsv_q1.bin");
+    let unused_p = dir.path().join("u.tsv");
+    let unused_n = dir.path().join("n.tsv");
+
+    let run_gm = |extra: &[&str]| {
+        let out = cphasing_bin()
+            .args(["topo-engine", "global-matrix"])
+            .args(["--contigs", cs.to_str().unwrap()])
+            .args(["--bipartite-a", set_a.to_str().unwrap()])
+            .args(["--bipartite-b", set_b.to_str().unwrap()])
+            .args(["--min-mapq", "0"])
+            .args(["--out-pairs", unused_p.to_str().unwrap()])
+            .args(["--out-nodes", unused_n.to_str().unwrap()])
+            .args(["-t", "2"])
+            .args(extra)
+            .output()
+            .expect("run global-matrix");
+        assert!(
+            out.status.success(),
+            "global-matrix failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_gm(&[
+        "--pairs-pqs",
+        dir.path().join("p.pairs.pqs").to_str().unwrap(),
+        "--counts-bin",
+        pqs_q0.to_str().unwrap(),
+        "--counts-bin-q1",
+        pqs_q1.to_str().unwrap(),
+        "--q1-min-mapq",
+        "1",
+    ]);
+    run_gm(&[
+        "--pairs-file",
+        pf.to_str().unwrap(),
+        "--counts-bin",
+        tsv_q0.to_str().unwrap(),
+        "--counts-bin-q1",
+        tsv_q1.to_str().unwrap(),
+        "--q1-min-mapq",
+        "1",
+    ]);
+    assert_eq!(fs::read(&pqs_q0).unwrap(), fs::read(&tsv_q0).unwrap());
+    assert_eq!(fs::read(&pqs_q1).unwrap(), fs::read(&tsv_q1).unwrap());
+
+    // 2. 4-end bin from multi-RG PQS vs TSV reference (including id1 > id2 LR/RL swap)
+    let pqs_4e = dir.path().join("pqs_4e.bin");
+    let tsv_4e = dir.path().join("tsv_4e.bin");
+    run_gm(&[
+        "--pairs-pqs",
+        dir.path().join("p.pairs.pqs").to_str().unwrap(),
+        "--pairs-4end-bin",
+        pqs_4e.to_str().unwrap(),
+    ]);
+    run_gm(&[
+        "--pairs-file",
+        pf.to_str().unwrap(),
+        "--pairs-4end-bin",
+        tsv_4e.to_str().unwrap(),
+    ]);
+    let b_pqs = fs::read(&pqs_4e).unwrap();
+    let b_tsv = fs::read(&tsv_4e).unwrap();
+    assert_eq!(&b_pqs[0..16], &b_tsv[0..16]);
+    let n_rec = u64::from_le_bytes(b_pqs[8..16].try_into().unwrap()) as usize;
+    assert_eq!(n_rec, 3);
+    for i in 0..n_rec {
+        let off = 16 + i * 48;
+        assert_eq!(&b_pqs[off..off + 8], &b_tsv[off..off + 8]);
+        for j in 0..5 {
+            let fo = off + 8 + j * 8;
+            let va = f64::from_le_bytes(b_pqs[fo..fo + 8].try_into().unwrap());
+            let vb = f64::from_le_bytes(b_tsv[fo..fo + 8].try_into().unwrap());
+            assert!((va - vb).abs() < 1e-9, "4end mismatch rec {i} field {j}: {va} vs {vb}");
+        }
+    }
+
+    // 3. profile3c dual q1+q0 scan on multi-RG Categorical PQS succeeds cleanly
+    let segs_tsv = dir.path().join("p3c_segs.tsv");
+    let ctgs_tsv = dir.path().join("p3c_ctgs.tsv");
+    let out_p3c = dir.path().join("p3c_out.bin");
+    // segments.tsv: seg, cid, b0, nb, clen, off, sb, se, osign, pc
+    fs::write(
+        &segs_tsv,
+        "u0\t0\t0\t1\t100000\t0\t1\t100000\t1\t1\n\
+         u1\t0\t1\t1\t100000\t0\t1\t100000\t1\t1\n\
+         u2\t0\t2\t1\t100000\t0\t1\t100000\t1\t1\n",
+    )
+    .unwrap();
+    // contigs.tsv: cid, b0, b1, clen
+    fs::write(
+        &ctgs_tsv,
+        "0\t0\t1\t100000\n\
+         0\t1\t2\t100000\n\
+         0\t2\t3\t100000\n",
+    )
+    .unwrap();
+    let p3c = cphasing_bin()
+        .args(["topo-engine", "profile3c"])
+        .args(["--pairs-pqs", dir.path().join("p.pairs.pqs").to_str().unwrap()])
+        .args(["--segments", segs_tsv.to_str().unwrap()])
+        .args(["--contigs", ctgs_tsv.to_str().unwrap()])
+        .args(["--output", out_p3c.to_str().unwrap()])
+        .args(["--min-mapq", "1"])
+        .args(["--q0-weight", "0.25"])
+        .args(["-t", "2"])
+        .output()
+        .expect("run profile3c");
+    assert!(
+        p3c.status.success(),
+        "profile3c failed: {}",
+        String::from_utf8_lossy(&p3c.stderr)
+    );
+    assert!(out_p3c.is_file());
+
+    // 4. Regression: profile3c dual scan handles Int32 mapq (non-UInt8) and out-of-range cid cleanly
+    let q0_i32 = dir.path().join("p_i32.pairs.pqs").join("q0");
+    fs::create_dir_all(&q0_i32).unwrap();
+    let mqs_i32: Vec<i32> = mqs.iter().map(|&v| v as i32).collect();
+    let mut df_i32 = df!(
+        "chrom1" => Series::new("chrom1".into(), &c1s)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap(),
+        "pos1" => &p1s,
+        "chrom2" => Series::new("chrom2".into(), &c2s)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap(),
+        "pos2" => &p2s,
+        "mapq" => &mqs_i32,
+    )
+    .unwrap();
+    ParquetWriter::new(fs::File::create(q0_i32.join("0.parquet")).unwrap())
+        .with_row_group_size(Some(40))
+        .with_statistics(StatisticsOptions::full())
+        .finish(&mut df_i32)
+        .unwrap();
+    let segs_extra = dir.path().join("p3c_segs_extra.tsv");
+    fs::write(
+        &segs_extra,
+        format!(
+            "{}u4\t999\t0\t1\t100000\t0\t1\t100000\t1\t1\n",
+            fs::read_to_string(&segs_tsv).unwrap()
+        ),
+    )
+    .unwrap();
+    let out_p3c_i32 = dir.path().join("p3c_i32_out.bin");
+    let p3c_i32 = cphasing_bin()
+        .args(["topo-engine", "profile3c"])
+        .args(["--pairs-pqs", dir.path().join("p_i32.pairs.pqs").to_str().unwrap()])
+        .args(["--segments", segs_extra.to_str().unwrap()])
+        .args(["--contigs", ctgs_tsv.to_str().unwrap()])
+        .args(["--output", out_p3c_i32.to_str().unwrap()])
+        .args(["--min-mapq", "1"])
+        .args(["--q0-weight", "0.25"])
+        .args(["-t", "2"])
+        .output()
+        .expect("run profile3c i32");
+    assert!(
+        p3c_i32.status.success(),
+        "profile3c i32 failed: {}",
+        String::from_utf8_lossy(&p3c_i32.stderr)
+    );
+    assert_eq!(fs::read(&out_p3c).unwrap(), fs::read(&out_p3c_i32).unwrap());
+}
+
+#[test]
+fn topo_engine_p1_scaffold_order_sweeps_lut_and_stage_c_exactness() {
+    cphasing::topo_engine::scaffold_order::verify_p1_optimizations_exactness()
+        .expect("P1 scaffold_order exactness check must pass");
 }

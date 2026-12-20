@@ -1,3 +1,4 @@
+use crate::topo_engine::pqs_fast::{ShardFooter, range_has_any};
 use anyhow::{Context, Result};
 use hashbrown::HashMap;
 use polars::prelude::*;
@@ -110,6 +111,7 @@ enum ChromLut<'a> {
     CatSlice {
         slice: &'a [u32],
         lut: Vec<u32>,
+        all_same_id: Option<u32>,
     },
     Cat {
         phys: &'a UInt32Chunked,
@@ -127,6 +129,7 @@ impl<'a> ChromLut<'a> {
             DataType::Categorical(_, _) => {
                 let ca = col.categorical()?;
                 let rev = ca.get_rev_map();
+                let is_local_singleton = matches!(&**rev, RevMapping::Local(a, _) if a.len() == 1);
                 let entries: Vec<(u32, &str)> = match &**rev {
                     RevMapping::Local(a, _) => (0..a.len())
                         .filter_map(|i| a.get(i).map(|s| (i as u32, s)))
@@ -148,7 +151,19 @@ impl<'a> ChromLut<'a> {
                 let phys = ca.physical();
                 if phys.null_count() == 0 {
                     if let Ok(slice) = phys.cont_slice() {
-                        return Ok((Self::CatSlice { slice, lut }, any_match));
+                        let all_same_id = if is_local_singleton && !lut.is_empty() && lut[0] != u32::MAX {
+                            Some(lut[0])
+                        } else {
+                            None
+                        };
+                        return Ok((
+                            Self::CatSlice {
+                                slice,
+                                lut,
+                                all_same_id,
+                            },
+                            any_match,
+                        ));
                     }
                 }
                 Ok((Self::Cat { phys, lut }, any_match))
@@ -163,10 +178,22 @@ impl<'a> ChromLut<'a> {
         }
     }
 
+    fn active_codes(&self) -> Option<Vec<(u32, u32)>> {
+        match self {
+            Self::CatSlice { lut, .. } | Self::Cat { lut, .. } => Some(
+                lut.iter()
+                    .enumerate()
+                    .filter_map(|(c, &id)| if id != u32::MAX { Some((c as u32, id)) } else { None })
+                    .collect(),
+            ),
+            Self::Str { .. } => None,
+        }
+    }
+
     #[inline]
     fn get_id(&self, i: usize) -> u32 {
         match self {
-            Self::CatSlice { slice, lut } => {
+            Self::CatSlice { slice, lut, .. } => {
                 let code = slice[i] as usize;
                 lut.get(code).copied().unwrap_or(u32::MAX)
             }
@@ -328,6 +355,87 @@ struct ProfileLayout {
     ctg_ranges: Vec<Vec<(usize, usize, i64)>>,
     seg_name_to_id: HashMap<String, u32>,
     seg_places: Vec<Vec<SegPlace>>,
+    sorted_all_segs: Vec<String>,
+    chr_sorted_segs: Vec<Vec<String>>,
+    seg_cid_mask: Vec<u128>,
+    seg_cids: Vec<Vec<u32>>,
+}
+
+impl ProfileLayout {
+    #[inline]
+    fn rg_may_match(&self, b1: Option<(&[u8], &[u8])>, b2: Option<(&[u8], &[u8])>) -> bool {
+        if self.sorted_all_segs.is_empty() {
+            return false;
+        }
+        if let Some((lo1, hi1)) = b1 {
+            if lo1 == hi1 {
+                let Ok(s1) = std::str::from_utf8(lo1) else {
+                    return true;
+                };
+                let Some(&sid1) = self.seg_name_to_id.get(s1) else {
+                    return false;
+                };
+                if let Some((lo2, hi2)) = b2 {
+                    if !self.seg_cids[sid1 as usize]
+                        .iter()
+                        .any(|&cid| range_has_any(&self.chr_sorted_segs[cid as usize], lo2, hi2))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if !range_has_any(&self.sorted_all_segs, lo1, hi1) {
+                return false;
+            }
+            if let Some((lo2, hi2)) = b2 {
+                if !range_has_any(&self.sorted_all_segs, lo2, hi2) {
+                    return false;
+                }
+            }
+        } else if let Some((lo2, hi2)) = b2 {
+            if !range_has_any(&self.sorted_all_segs, lo2, hi2) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn dict_shares_chr(&self, a1: &[(u32, u32)], a2: &[(u32, u32)]) -> bool {
+        if a1.is_empty() || a2.is_empty() {
+            return false;
+        }
+        if self.n_chrs <= 128 {
+            let mut m1 = 0u128;
+            for &(_, sid) in a1 {
+                m1 |= self.seg_cid_mask[sid as usize];
+            }
+            if m1 == 0 {
+                return false;
+            }
+            let mut m2 = 0u128;
+            for &(_, sid) in a2 {
+                m2 |= self.seg_cid_mask[sid as usize];
+            }
+            (m1 & m2) != 0
+        } else {
+            let mut c1s: hashbrown::HashSet<u32> = hashbrown::HashSet::with_capacity(a1.len() * 2);
+            for &(_, sid) in a1 {
+                for &cid in &self.seg_cids[sid as usize] {
+                    c1s.insert(cid);
+                }
+            }
+            for &(_, sid) in a2 {
+                for &cid in &self.seg_cids[sid as usize] {
+                    if c1s.contains(&cid) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
 }
 
 fn load_profile_layout(segments_tsv: &Path, contigs_tsv: &Path) -> Result<ProfileLayout> {
@@ -381,6 +489,10 @@ fn load_profile_layout(segments_tsv: &Path, contigs_tsv: &Path) -> Result<Profil
             if p.len() < 10 {
                 continue;
             }
+            let cid: u32 = p[1].parse()?;
+            if (cid as usize) >= n_chrs {
+                continue;
+            }
             let seg = p[0];
             let sid = if let Some(&id) = seg_name_to_id.get(seg) {
                 id
@@ -391,7 +503,7 @@ fn load_profile_layout(segments_tsv: &Path, contigs_tsv: &Path) -> Result<Profil
                 id
             };
             let sp = SegPlace {
-                cid: p[1].parse()?,
+                cid,
                 b0: p[2].parse()?,
                 nb: p[3].parse()?,
                 clen: p[4].parse()?,
@@ -405,6 +517,39 @@ fn load_profile_layout(segments_tsv: &Path, contigs_tsv: &Path) -> Result<Profil
         }
     }
 
+    let n_segs = seg_places.len();
+    let mut sorted_all_segs: Vec<String> = seg_name_to_id.keys().cloned().collect();
+    sorted_all_segs.sort();
+    let mut chr_sorted_segs: Vec<Vec<String>> = vec![Vec::new(); n_chrs];
+    let mut seg_cid_mask: Vec<u128> = if n_chrs <= 128 {
+        vec![0u128; n_segs]
+    } else {
+        Vec::new()
+    };
+    let mut seg_cids: Vec<Vec<u32>> = vec![Vec::new(); n_segs];
+    for (name, &sid) in &seg_name_to_id {
+        let su = sid as usize;
+        for sp in &seg_places[su] {
+            let cid_u = sp.cid as usize;
+            if cid_u >= n_chrs {
+                continue;
+            }
+            seg_cids[su].push(sp.cid);
+            if n_chrs <= 128 {
+                seg_cid_mask[su] |= 1u128 << sp.cid;
+            }
+            chr_sorted_segs[cid_u].push(name.clone());
+        }
+    }
+    for cs in &mut chr_sorted_segs {
+        cs.sort();
+        cs.dedup();
+    }
+    for sc in &mut seg_cids {
+        sc.sort_unstable();
+        sc.dedup();
+    }
+
     Ok(ProfileLayout {
         n_chrs,
         chr_n_bins,
@@ -413,6 +558,10 @@ fn load_profile_layout(segments_tsv: &Path, contigs_tsv: &Path) -> Result<Profil
         ctg_ranges,
         seg_name_to_id,
         seg_places,
+        sorted_all_segs,
+        chr_sorted_segs,
+        seg_cid_mask,
+        seg_cids,
     })
 }
 
@@ -428,108 +577,183 @@ fn scan_profile_shard(
     fit_tri: &mut [f64],
     held_tri: &mut [f64],
 ) -> Result<()> {
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    if !schema.contains("chrom1")
-        || !schema.contains("pos1")
-        || !schema.contains("chrom2")
-        || !schema.contains("pos2")
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1")
+        || !footer.schema.contains("pos1")
+        || !footer.schema.contains("chrom2")
+        || !footer.schema.contains("pos2")
     {
         return Ok(());
     }
-    let cols = vec![
-        "chrom1".to_string(),
-        "pos1".to_string(),
-        "chrom2".to_string(),
-        "pos2".to_string(),
-    ];
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(());
-    }
+    let c1_idx = footer.find_rg_col_idx("chrom1");
+    let c2_idx = footer.find_rg_col_idx("chrom2");
 
-    let (c1, any1) = ChromLut::from_column(df.column("chrom1")?, &layout.seg_name_to_id)?;
-    if !any1 {
-        return Ok(());
-    }
-    let (c2, any2) = ChromLut::from_column(df.column("chrom2")?, &layout.seg_name_to_id)?;
-    if !any2 {
-        return Ok(());
-    }
-
-    let p1_raw = df.column("pos1")?;
-    let p1_cast = prepare_pos_col(p1_raw)?;
-    let p2_raw = df.column("pos2")?;
-    let p2_cast = prepare_pos_col(p2_raw)?;
-    let p1 = PosI64Slice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
-    let p2 = PosI64Slice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
-
-    for i in 0..nrows {
-        let id1 = c1.get_id(i);
-        if id1 == u32::MAX {
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
             continue;
         }
-        let id2 = c2.get_id(i);
-        if id2 == u32::MAX {
+        let b1 = c1_idx.and_then(|ci| footer.rg_str_bounds(rg_idx, ci));
+        let b2 = c2_idx.and_then(|ci| footer.rg_str_bounds(rg_idx, ci));
+        if !layout.rg_may_match(b1, b2) {
             continue;
         }
-        let hits1 = &layout.seg_places[id1 as usize];
-        let hits2 = &layout.seg_places[id2 as usize];
-        // Fast check for common 1x1 case
-        if hits1.len() == 1 && hits2.len() == 1 {
-            let h1 = &hits1[0];
-            let h2 = &hits2[0];
-            if h1.cid != h2.cid {
-                continue;
+        // Stage 1: read ONLY (chrom1, chrom2) for this single row group (zero rechunking)
+        let df1 = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df1.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLut::from_column(df1.column("chrom1")?, &layout.seg_name_to_id)?;
+        if !any1 {
+            continue;
+        }
+        let (c2, any2) = ChromLut::from_column(df1.column("chrom2")?, &layout.seg_name_to_id)?;
+        if !any2 {
+            continue;
+        }
+        let dict_pair = match (c1.active_codes(), c2.active_codes()) {
+            (Some(a1), Some(a2)) => {
+                if !layout.dict_shares_chr(&a1, &a2) {
+                    continue;
+                }
+                Some((a1, a2))
             }
-            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-                continue;
-            };
-            let span1 = h1.se - h1.sb;
-            let span2 = h2.se - h2.sb;
-            let rx1 = h1.off
-                + if h1.osign == 1 {
-                    (pos1 - h1.sb).clamp(0, span1 - 1)
-                } else {
-                    (h1.se - pos1).clamp(0, span1 - 1)
-                };
-            let rx2 = h2.off
-                + if h2.osign == 1 {
-                    (pos2 - h2.sb).clamp(0, span2 - 1)
-                } else {
-                    (h2.se - pos2).clamp(0, span2 - 1)
-                };
-            let b1 = (h1.b0 + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
-                as usize;
-            let b2 = (h2.b0 + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
-                as usize;
-            let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
-            let cid = h1.cid as usize;
-            let nb = layout.chr_n_bins[cid];
-            let idx = layout.chr_tri_off[cid] + tri_index(nb, ba, bb);
-            let w = 1.0 / (h1.pc.min(h2.pc) as f64);
-            if ((pos1 + pos2 * 3) & 1) == 0 {
-                fit_tri[idx] += w;
-            } else {
-                held_tri[idx] += w;
-            }
-            continue;
-        }
-        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-            continue;
+            _ => None,
         };
-        let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
-        for h1 in hits1 {
-            for h2 in hits2 {
+
+        // Stage 2: decompress (pos1, pos2) ONLY for row groups with >=1 shared-chromosome pair
+        let df2 = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["pos1".to_string(), "pos2".to_string()],
+        )?;
+        if df2.height() != nrows {
+            continue;
+        }
+        let p1_raw = df2.column("pos1")?;
+        let p1_cast = prepare_pos_col(p1_raw)?;
+        let p2_raw = df2.column("pos2")?;
+        let p2_cast = prepare_pos_col(p2_raw)?;
+        let p1 = PosI64Slice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
+        let p2 = PosI64Slice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
+
+        // L1-cache fast path when `chrom1` has a single active single-placement segment
+        if let (
+            Some((a1, _)),
+            ChromLut::CatSlice {
+                slice: s1,
+                all_same_id,
+                ..
+            },
+            ChromLut::CatSlice {
+                slice: s2,
+                lut: l2,
+                ..
+            },
+        ) = (&dict_pair, &c1, &c2)
+        {
+            if a1.len() == 1 {
+                let (code1_only, id1) = a1[0];
+                let hits1 = &layout.seg_places[id1 as usize];
+                if hits1.len() == 1 {
+                    let h1 = &hits1[0];
+                    let cid1 = h1.cid;
+                    let nb = layout.chr_n_bins[cid1 as usize];
+                    let tri_off = layout.chr_tri_off[cid1 as usize];
+                    let span1 = h1.se - h1.sb;
+                    let all_c1_same = *all_same_id == Some(id1);
+                    let k2 = l2.len();
+                    let mut c2_match = vec![u32::MAX; k2];
+                    for code2 in 0..k2 {
+                        let id2 = l2[code2];
+                        if id2 != u32::MAX
+                            && layout.seg_places[id2 as usize]
+                                .iter()
+                                .any(|h2| h2.cid == cid1)
+                        {
+                            c2_match[code2] = id2;
+                        }
+                    }
+                    for i in 0..nrows {
+                        if !all_c1_same && s1[i] != code1_only {
+                            continue;
+                        }
+                        let code2 = s2[i] as usize;
+                        let id2 = if code2 < k2 {
+                            c2_match[code2]
+                        } else {
+                            u32::MAX
+                        };
+                        if id2 == u32::MAX {
+                            continue;
+                        }
+                        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                            continue;
+                        };
+                        let rx1 = h1.off
+                            + if h1.osign == 1 {
+                                (pos1 - h1.sb).clamp(0, span1 - 1)
+                            } else {
+                                (h1.se - pos1).clamp(0, span1 - 1)
+                            };
+                        let b1 = (h1.b0
+                            + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
+                            as usize;
+                        let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
+                        let hits2 = &layout.seg_places[id2 as usize];
+                        for h2 in hits2 {
+                            if h2.cid != cid1 {
+                                continue;
+                            }
+                            let span2 = h2.se - h2.sb;
+                            let rx2 = h2.off
+                                + if h2.osign == 1 {
+                                    (pos2 - h2.sb).clamp(0, span2 - 1)
+                                } else {
+                                    (h2.se - pos2).clamp(0, span2 - 1)
+                                };
+                            let b2 = (h2.b0
+                                + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
+                                as usize;
+                            let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+                            let idx = tri_off + tri_index(nb, ba, bb);
+                            let w = 1.0 / (h1.pc.min(h2.pc) as f64);
+                            if is_fit {
+                                fit_tri[idx] += w;
+                            } else {
+                                held_tri[idx] += w;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        for i in 0..nrows {
+            let id1 = c1.get_id(i);
+            if id1 == u32::MAX {
+                continue;
+            }
+            let id2 = c2.get_id(i);
+            if id2 == u32::MAX {
+                continue;
+            }
+            let hits1 = &layout.seg_places[id1 as usize];
+            let hits2 = &layout.seg_places[id2 as usize];
+            if hits1.len() == 1 && hits2.len() == 1 {
+                let h1 = &hits1[0];
+                let h2 = &hits2[0];
                 if h1.cid != h2.cid {
                     continue;
                 }
+                let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                    continue;
+                };
                 let span1 = h1.se - h1.sb;
                 let span2 = h2.se - h2.sb;
                 let rx1 = h1.off
@@ -544,21 +768,61 @@ fn scan_profile_shard(
                     } else {
                         (h2.se - pos2).clamp(0, span2 - 1)
                     };
-                let b1 = (h1.b0
-                    + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
+                let b1 = (h1.b0 + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
                     as usize;
-                let b2 = (h2.b0
-                    + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
+                let b2 = (h2.b0 + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
                     as usize;
                 let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
                 let cid = h1.cid as usize;
                 let nb = layout.chr_n_bins[cid];
                 let idx = layout.chr_tri_off[cid] + tri_index(nb, ba, bb);
                 let w = 1.0 / (h1.pc.min(h2.pc) as f64);
-                if is_fit {
+                if ((pos1 + pos2 * 3) & 1) == 0 {
                     fit_tri[idx] += w;
                 } else {
                     held_tri[idx] += w;
+                }
+                continue;
+            }
+            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                continue;
+            };
+            let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
+            for h1 in hits1 {
+                for h2 in hits2 {
+                    if h1.cid != h2.cid {
+                        continue;
+                    }
+                    let span1 = h1.se - h1.sb;
+                    let span2 = h2.se - h2.sb;
+                    let rx1 = h1.off
+                        + if h1.osign == 1 {
+                            (pos1 - h1.sb).clamp(0, span1 - 1)
+                        } else {
+                            (h1.se - pos1).clamp(0, span1 - 1)
+                        };
+                    let rx2 = h2.off
+                        + if h2.osign == 1 {
+                            (pos2 - h2.sb).clamp(0, span2 - 1)
+                        } else {
+                            (h2.se - pos2).clamp(0, span2 - 1)
+                        };
+                    let b1 = (h1.b0
+                        + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
+                        as usize;
+                    let b2 = (h2.b0
+                        + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
+                        as usize;
+                    let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+                    let cid = h1.cid as usize;
+                    let nb = layout.chr_n_bins[cid];
+                    let idx = layout.chr_tri_off[cid] + tri_index(nb, ba, bb);
+                    let w = 1.0 / (h1.pc.min(h2.pc) as f64);
+                    if is_fit {
+                        fit_tri[idx] += w;
+                    } else {
+                        held_tri[idx] += w;
+                    }
                 }
             }
         }
@@ -577,120 +841,200 @@ fn scan_profile_shard_dual(
     fit_q0: &mut [f64],
     held_q0: &mut [f64],
 ) -> Result<bool> {
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    if !schema.contains("chrom1")
-        || !schema.contains("pos1")
-        || !schema.contains("chrom2")
-        || !schema.contains("pos2")
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1")
+        || !footer.schema.contains("pos1")
+        || !footer.schema.contains("chrom2")
+        || !footer.schema.contains("pos2")
     {
         return Ok(true);
     }
-    if !schema.contains("mapq") {
+    if !footer.schema.contains("mapq") {
         return Ok(false);
     }
-    let cols = vec![
-        "chrom1".to_string(),
-        "pos1".to_string(),
-        "chrom2".to_string(),
-        "pos2".to_string(),
-        "mapq".to_string(),
-    ];
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(true);
-    }
+    let c1_idx = footer.find_rg_col_idx("chrom1");
+    let c2_idx = footer.find_rg_col_idx("chrom2");
 
-    let (c1, any1) = ChromLut::from_column(df.column("chrom1")?, &layout.seg_name_to_id)?;
-    if !any1 {
-        return Ok(true);
-    }
-    let (c2, any2) = ChromLut::from_column(df.column("chrom2")?, &layout.seg_name_to_id)?;
-    if !any2 {
-        return Ok(true);
-    }
-
-    let p1_raw = df.column("pos1")?;
-    let p1_cast = prepare_pos_col(p1_raw)?;
-    let p2_raw = df.column("pos2")?;
-    let p2_cast = prepare_pos_col(p2_raw)?;
-    let p1 = PosI64Slice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
-    let p2 = PosI64Slice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
-    let mq_col = U8Col::from_column(df.column("mapq")?)?;
-
-    for i in 0..nrows {
-        let id1 = c1.get_id(i);
-        if id1 == u32::MAX {
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
             continue;
         }
-        let id2 = c2.get_id(i);
-        if id2 == u32::MAX {
+        let b1 = c1_idx.and_then(|ci| footer.rg_str_bounds(rg_idx, ci));
+        let b2 = c2_idx.and_then(|ci| footer.rg_str_bounds(rg_idx, ci));
+        if !layout.rg_may_match(b1, b2) {
             continue;
         }
-        let is_q1 = mq_col.get(i) >= min_mapq;
-        let hits1 = &layout.seg_places[id1 as usize];
-        let hits2 = &layout.seg_places[id2 as usize];
-        if hits1.len() == 1 && hits2.len() == 1 {
-            let h1 = &hits1[0];
-            let h2 = &hits2[0];
-            if h1.cid != h2.cid {
-                continue;
-            }
-            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-                continue;
-            };
-            let span1 = h1.se - h1.sb;
-            let span2 = h2.se - h2.sb;
-            let rx1 = h1.off
-                + if h1.osign == 1 {
-                    (pos1 - h1.sb).clamp(0, span1 - 1)
-                } else {
-                    (h1.se - pos1).clamp(0, span1 - 1)
-                };
-            let rx2 = h2.off
-                + if h2.osign == 1 {
-                    (pos2 - h2.sb).clamp(0, span2 - 1)
-                } else {
-                    (h2.se - pos2).clamp(0, span2 - 1)
-                };
-            let b1 = (h1.b0 + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
-                as usize;
-            let b2 = (h2.b0 + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
-                as usize;
-            let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
-            let cid = h1.cid as usize;
-            let nb = layout.chr_n_bins[cid];
-            let idx = layout.chr_tri_off[cid] + tri_index(nb, ba, bb);
-            let w = 1.0 / (h1.pc.min(h2.pc) as f64);
-            let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
-            if is_q1 {
-                if is_fit {
-                    fit_q1[idx] += w;
-                } else {
-                    held_q1[idx] += w;
+        // Stage 1: read ONLY (chrom1, chrom2) for this single row group (zero rechunking)
+        let df1 = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df1.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLut::from_column(df1.column("chrom1")?, &layout.seg_name_to_id)?;
+        if !any1 {
+            continue;
+        }
+        let (c2, any2) = ChromLut::from_column(df1.column("chrom2")?, &layout.seg_name_to_id)?;
+        if !any2 {
+            continue;
+        }
+        let dict_pair = match (c1.active_codes(), c2.active_codes()) {
+            (Some(a1), Some(a2)) => {
+                if !layout.dict_shares_chr(&a1, &a2) {
+                    continue;
                 }
-            } else if is_fit {
-                fit_q0[idx] += w;
-            } else {
-                held_q0[idx] += w;
+                Some((a1, a2))
             }
+            _ => None,
+        };
+
+        // Stage 2: decompress (pos1, pos2, mapq) ONLY for surviving row groups
+        let df2 = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["pos1".to_string(), "pos2".to_string(), "mapq".to_string()],
+        )?;
+        if df2.height() != nrows {
             continue;
         }
-        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-            continue;
+        let p1_raw = df2.column("pos1")?;
+        let p1_cast = prepare_pos_col(p1_raw)?;
+        let p2_raw = df2.column("pos2")?;
+        let p2_cast = prepare_pos_col(p2_raw)?;
+        let p1 = PosI64Slice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
+        let p2 = PosI64Slice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
+        let mq_raw = df2.column("mapq")?;
+        let mq_cast = if !matches!(mq_raw.dtype(), DataType::UInt8) {
+            Some(mq_raw.cast(&DataType::UInt8)?)
+        } else {
+            None
         };
-        let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
-        for h1 in hits1 {
-            for h2 in hits2 {
+        let mq_col = U8Col::from_column(mq_cast.as_ref().unwrap_or(mq_raw))?;
+
+        if let (
+            Some((a1, _)),
+            ChromLut::CatSlice {
+                slice: s1,
+                all_same_id,
+                ..
+            },
+            ChromLut::CatSlice {
+                slice: s2,
+                lut: l2,
+                ..
+            },
+        ) = (&dict_pair, &c1, &c2)
+        {
+            if a1.len() == 1 {
+                let (code1_only, id1) = a1[0];
+                let hits1 = &layout.seg_places[id1 as usize];
+                if hits1.len() == 1 {
+                    let h1 = &hits1[0];
+                    let cid1 = h1.cid;
+                    let nb = layout.chr_n_bins[cid1 as usize];
+                    let tri_off = layout.chr_tri_off[cid1 as usize];
+                    let span1 = h1.se - h1.sb;
+                    let all_c1_same = *all_same_id == Some(id1);
+                    let k2 = l2.len();
+                    let mut c2_match = vec![u32::MAX; k2];
+                    for code2 in 0..k2 {
+                        let id2 = l2[code2];
+                        if id2 != u32::MAX
+                            && layout.seg_places[id2 as usize]
+                                .iter()
+                                .any(|h2| h2.cid == cid1)
+                        {
+                            c2_match[code2] = id2;
+                        }
+                    }
+                    for i in 0..nrows {
+                        if !all_c1_same && s1[i] != code1_only {
+                            continue;
+                        }
+                        let code2 = s2[i] as usize;
+                        let id2 = if code2 < k2 {
+                            c2_match[code2]
+                        } else {
+                            u32::MAX
+                        };
+                        if id2 == u32::MAX {
+                            continue;
+                        }
+                        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                            continue;
+                        };
+                        let is_q1 = mq_col.get(i) >= min_mapq;
+                        let rx1 = h1.off
+                            + if h1.osign == 1 {
+                                (pos1 - h1.sb).clamp(0, span1 - 1)
+                            } else {
+                                (h1.se - pos1).clamp(0, span1 - 1)
+                            };
+                        let b1 = (h1.b0
+                            + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
+                            as usize;
+                        let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
+                        let hits2 = &layout.seg_places[id2 as usize];
+                        for h2 in hits2 {
+                            if h2.cid != cid1 {
+                                continue;
+                            }
+                            let span2 = h2.se - h2.sb;
+                            let rx2 = h2.off
+                                + if h2.osign == 1 {
+                                    (pos2 - h2.sb).clamp(0, span2 - 1)
+                                } else {
+                                    (h2.se - pos2).clamp(0, span2 - 1)
+                                };
+                            let b2 = (h2.b0
+                                + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
+                                as usize;
+                            let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+                            let idx = tri_off + tri_index(nb, ba, bb);
+                            let w = 1.0 / (h1.pc.min(h2.pc) as f64);
+                            if is_q1 {
+                                if is_fit {
+                                    fit_q1[idx] += w;
+                                } else {
+                                    held_q1[idx] += w;
+                                }
+                            } else if is_fit {
+                                fit_q0[idx] += w;
+                            } else {
+                                held_q0[idx] += w;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        for i in 0..nrows {
+            let id1 = c1.get_id(i);
+            if id1 == u32::MAX {
+                continue;
+            }
+            let id2 = c2.get_id(i);
+            if id2 == u32::MAX {
+                continue;
+            }
+            let is_q1 = mq_col.get(i) >= min_mapq;
+            let hits1 = &layout.seg_places[id1 as usize];
+            let hits2 = &layout.seg_places[id2 as usize];
+            if hits1.len() == 1 && hits2.len() == 1 {
+                let h1 = &hits1[0];
+                let h2 = &hits2[0];
                 if h1.cid != h2.cid {
                     continue;
                 }
+                let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                    continue;
+                };
                 let span1 = h1.se - h1.sb;
                 let span2 = h2.se - h2.sb;
                 let rx1 = h1.off
@@ -705,17 +1049,16 @@ fn scan_profile_shard_dual(
                     } else {
                         (h2.se - pos2).clamp(0, span2 - 1)
                     };
-                let b1 = (h1.b0
-                    + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
+                let b1 = (h1.b0 + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
                     as usize;
-                let b2 = (h2.b0
-                    + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
+                let b2 = (h2.b0 + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
                     as usize;
                 let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
                 let cid = h1.cid as usize;
                 let nb = layout.chr_n_bins[cid];
                 let idx = layout.chr_tri_off[cid] + tri_index(nb, ba, bb);
                 let w = 1.0 / (h1.pc.min(h2.pc) as f64);
+                let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
                 if is_q1 {
                     if is_fit {
                         fit_q1[idx] += w;
@@ -726,6 +1069,54 @@ fn scan_profile_shard_dual(
                     fit_q0[idx] += w;
                 } else {
                     held_q0[idx] += w;
+                }
+                continue;
+            }
+            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                continue;
+            };
+            let is_fit = ((pos1 + pos2 * 3) & 1) == 0;
+            for h1 in hits1 {
+                for h2 in hits2 {
+                    if h1.cid != h2.cid {
+                        continue;
+                    }
+                    let span1 = h1.se - h1.sb;
+                    let span2 = h2.se - h2.sb;
+                    let rx1 = h1.off
+                        + if h1.osign == 1 {
+                            (pos1 - h1.sb).clamp(0, span1 - 1)
+                        } else {
+                            (h1.se - pos1).clamp(0, span1 - 1)
+                        };
+                    let rx2 = h2.off
+                        + if h2.osign == 1 {
+                            (pos2 - h2.sb).clamp(0, span2 - 1)
+                        } else {
+                            (h2.se - pos2).clamp(0, span2 - 1)
+                        };
+                    let b1 = (h1.b0
+                        + ((rx1 * h1.nb as i64) / h1.clen).clamp(0, h1.nb as i64 - 1) as i32)
+                        as usize;
+                    let b2 = (h2.b0
+                        + ((rx2 * h2.nb as i64) / h2.clen).clamp(0, h2.nb as i64 - 1) as i32)
+                        as usize;
+                    let (ba, bb) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+                    let cid = h1.cid as usize;
+                    let nb = layout.chr_n_bins[cid];
+                    let idx = layout.chr_tri_off[cid] + tri_index(nb, ba, bb);
+                    let w = 1.0 / (h1.pc.min(h2.pc) as f64);
+                    if is_q1 {
+                        if is_fit {
+                            fit_q1[idx] += w;
+                        } else {
+                            held_q1[idx] += w;
+                        }
+                    } else if is_fit {
+                        fit_q0[idx] += w;
+                    } else {
+                        held_q0[idx] += w;
+                    }
                 }
             }
         }

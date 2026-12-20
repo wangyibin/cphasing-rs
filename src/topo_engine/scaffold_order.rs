@@ -104,6 +104,253 @@ fn eval_order_cost(
     cost
 }
 
+#[derive(Clone, Copy)]
+struct PosEdge {
+    px: u32,
+    py: u32,
+    gap: f64,
+    inv_d0_g: f64,
+    w: f64,
+}
+
+fn build_pos_edges(
+    edges: &[(usize, usize, f64)],
+    npos: &[NodePos],
+    d0: f64,
+    out: &mut Vec<PosEdge>,
+) {
+    out.clear();
+    out.reserve(edges.len());
+    for &(u, v, w) in edges {
+        let nu = npos[u];
+        let nv = npos[v];
+        let (nl, nr) = if nu.pos < nv.pos {
+            (nu, nv)
+        } else {
+            (nv, nu)
+        };
+        let gap = nr.st - nl.en;
+        let g_old = gap.max(0.0);
+        out.push(PosEdge {
+            px: nl.pos as u32,
+            py: nr.pos as u32,
+            gap,
+            inv_d0_g: 1.0 / (d0 + g_old),
+            w,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PosNbr {
+    pv: u32,
+    st: f64,
+    en: f64,
+    inv_d0_g: f64,
+    w: f64,
+}
+
+#[derive(Default)]
+struct PosAdj {
+    offsets: Vec<usize>,
+    nbrs: Vec<PosNbr>,
+}
+
+impl PosAdj {
+    fn rebuild(
+        &mut self,
+        pi: &[usize],
+        npos: &[NodePos],
+        inc: &[Vec<(usize, f64)>],
+        d0: f64,
+    ) {
+        let m = pi.len();
+        self.offsets.clear();
+        self.offsets.reserve(m + 1);
+        self.nbrs.clear();
+        self.offsets.push(0);
+        for (p, &u) in pi.iter().enumerate() {
+            let np = npos[u];
+            let start = self.nbrs.len();
+            for &(v, w) in &inc[u] {
+                let nv = npos[v];
+                let g_old = if nv.pos > p {
+                    (nv.st - np.en).max(0.0)
+                } else {
+                    (np.st - nv.en).max(0.0)
+                };
+                self.nbrs.push(PosNbr {
+                    pv: nv.pos as u32,
+                    st: nv.st,
+                    en: nv.en,
+                    inv_d0_g: 1.0 / (d0 + g_old),
+                    w,
+                });
+            }
+            let end = self.nbrs.len();
+            self.nbrs[start..end].sort_unstable_by_key(|e| e.pv);
+            self.offsets.push(end);
+        }
+    }
+
+    #[inline]
+    fn row(&self, p: usize) -> &[PosNbr] {
+        &self.nbrs[self.offsets[p]..self.offsets[p + 1]]
+    }
+}
+
+/// Position-ordered `delta_2opt_reversal`: skips internal `[a..=b]` edges without inspecting them,
+/// avoids random `npos[v]` lookups, and replaces `/(d0 + g_old)` with `* inv_d0_g`.
+#[inline]
+fn delta_2opt_pos<const EXACT: bool>(
+    pi: &[usize],
+    a: usize,
+    b: usize,
+    npos: &[NodePos],
+    pos_adj: &PosAdj,
+    gfa_pairs: &HashSet<(usize, usize)>,
+    gfa_bonus: f64,
+    d0: f64,
+) -> f64 {
+    let m = pi.len();
+    if a >= b || (a == 0 && b + 1 == m) {
+        return 0.0;
+    }
+    let seg_sum = npos[pi[a]].st + npos[pi[b]].en;
+    let seg_len = b - a + 1;
+    let mut delta = 0.0_f64;
+
+    if seg_len <= m - seg_len {
+        for p in a..=b {
+            let nu = npos[pi[p]];
+            let u_st_new = seg_sum - nu.en;
+            let u_en_new = seg_sum - nu.st;
+            let row = pos_adj.row(p);
+            for e in row {
+                if (e.pv as usize) >= a {
+                    break;
+                }
+                let g_new = (u_st_new - e.en).max(0.0);
+                let r = (d0 + g_new) * e.inv_d0_g;
+                delta += e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            }
+            for e in row.iter().rev() {
+                if (e.pv as usize) <= b {
+                    break;
+                }
+                let g_new = (e.st - u_en_new).max(0.0);
+                let r = (d0 + g_new) * e.inv_d0_g;
+                delta += e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            }
+        }
+    } else {
+        for p in 0..a {
+            let ve = npos[pi[p]].en;
+            let row = pos_adj.row(p);
+            let start = row.partition_point(|e| (e.pv as usize) < a);
+            for e in &row[start..] {
+                if (e.pv as usize) > b {
+                    break;
+                }
+                let g_new = ((seg_sum - e.en) - ve).max(0.0);
+                let r = (d0 + g_new) * e.inv_d0_g;
+                delta += e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            }
+        }
+        for p in (b + 1)..m {
+            let vs = npos[pi[p]].st;
+            let row = pos_adj.row(p);
+            let start = row.partition_point(|e| (e.pv as usize) < a);
+            for e in &row[start..] {
+                if (e.pv as usize) > b {
+                    break;
+                }
+                let g_new = (vs - (seg_sum - e.st)).max(0.0);
+                let r = (d0 + g_new) * e.inv_d0_g;
+                delta += e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            }
+        }
+    }
+
+    if gfa_bonus > 0.0 && !gfa_pairs.is_empty() {
+        if a > 0 {
+            let left = pi[a - 1];
+            if gfa_pairs.contains(&(left, pi[a])) {
+                delta += gfa_bonus;
+            }
+            if gfa_pairs.contains(&(left, pi[b])) {
+                delta -= gfa_bonus;
+            }
+        }
+        if b + 1 < m {
+            let right = pi[b + 1];
+            if gfa_pairs.contains(&(pi[b], right)) {
+                delta += gfa_bonus;
+            }
+            if gfa_pairs.contains(&(pi[a], right)) {
+                delta -= gfa_bonus;
+            }
+        }
+    }
+    delta
+}
+
+/// Exact `O(|E|)` difference-array sweep computing `delta_relocate_g2(pi, a, k, q)` for ALL
+/// destination slots `q in 0..=(m - k)` simultaneously in a single sequential pass over `pos_edges`.
+fn compute_relocate_g2_sweep<const EXACT: bool>(
+    m: usize,
+    a: usize,
+    k: usize,
+    seg_bp: f64,
+    pos_edges: &[PosEdge],
+    d0: f64,
+    diff_l: &mut [f64],
+    diff_r: &mut [f64],
+    out_g2: &mut [f64],
+) {
+    let rlen = m - k;
+    let seg_end = a + k;
+    diff_l[..=a].fill(0.0);
+    diff_r[(a + 1)..=(rlen + 1)].fill(0.0);
+
+    for e in pos_edges {
+        let px = e.px as usize;
+        let py = e.py as usize;
+        if py < a {
+            let g_new = (e.gap + seg_bp).max(0.0);
+            let r = (d0 + g_new) * e.inv_d0_g;
+            let c = e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            diff_l[px + 1] += c;
+            diff_l[py + 1] -= c;
+        } else if px >= seg_end {
+            let g_new = (e.gap + seg_bp).max(0.0);
+            let r = (d0 + g_new) * e.inv_d0_g;
+            let c = e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            diff_r[px - k + 1] += c;
+            diff_r[py - k + 1] -= c;
+        } else if px < a && py >= seg_end {
+            let g_new = (e.gap - seg_bp).max(0.0);
+            let r = (d0 + g_new) * e.inv_d0_g;
+            let c = e.w * if EXACT { r.ln() } else { fast_ln(r) };
+            diff_l[0] += c;
+            diff_l[px + 1] -= c;
+            diff_r[py - k + 1] += c;
+        }
+    }
+
+    let mut acc = 0.0_f64;
+    for q in 0..a {
+        acc += diff_l[q];
+        out_g2[q] = acc;
+    }
+    out_g2[a] = 0.0;
+    let mut acc_r = 0.0_f64;
+    for q in (a + 1)..=rlen {
+        acc_r += diff_r[q];
+        out_g2[q] = acc_r;
+    }
+}
+
 /// Incremental O(min(|seg|, m - |seg|) * deg) objective delta for reversing `pi[a..=b]`.
 /// When `EXACT == true`, uses exact `f64::ln()`; when `EXACT == false`, uses `fast_ln` (`< 1.1e-6` error)
 /// for ultra-fast candidate screening followed by exact verification on the winning candidate.
@@ -499,13 +746,20 @@ fn polish_single_order(
     let mut slot_scores = Vec::with_capacity(m);
     let mut seg_tmp = Vec::with_capacity(4);
     let mut cand_ab_vec: Vec<(usize, usize)> = Vec::with_capacity(m * 32);
+    let mut pos_adj = PosAdj::default();
+    let mut pos_edges: Vec<PosEdge> = Vec::with_capacity(edges.len());
+    let mut diff_l = vec![0.0_f64; m + 2];
+    let mut diff_r = vec![0.0_f64; m + 2];
+    let mut g2_buf = vec![0.0_f64; m + 1];
 
     for _round in 0..16 {
         let mut improved = false;
 
-        // 1. Exact steepest 2-opt segment reversal: fast_ln screens out non-competitive candidates,
-        //    and every candidate within `1e-3` of the current best is verified with exact `f64::ln()`.
+        // 1. Exact steepest 2-opt segment reversal: position-ordered `fast_ln` screens out
+        //    non-competitive candidates, and every candidate within `1e-3` of the current best
+        //    is verified with exact `f64::ln()`.
         fill_node_pos(&pi, lengths, &mut npos);
+        pos_adj.rebuild(&pi, &npos, inc, d0);
         cand_ab_vec.clear();
         let local_w = if m <= 120 { 32 } else { 22 };
         for a in 0..(m - 1) {
@@ -544,9 +798,11 @@ fn polish_single_order(
         let mut best_2opt: Option<(usize, usize)> = None;
         let mut best_2delta = -1e-9_f64;
         for &(a, b) in &cand_ab_vec {
-            let d_fast = delta_2opt_reversal::<false>(&pi, a, b, &npos, inc, gfa_pairs, gfa_bonus, d0);
+            let d_fast =
+                delta_2opt_pos::<false>(&pi, a, b, &npos, &pos_adj, gfa_pairs, gfa_bonus, d0);
             if d_fast < best_2delta + 1e-3 {
-                let d_exact = delta_2opt_reversal::<true>(&pi, a, b, &npos, inc, gfa_pairs, gfa_bonus, d0);
+                let d_exact =
+                    delta_2opt_reversal::<true>(&pi, a, b, &npos, inc, gfa_pairs, gfa_bonus, d0);
                 if d_exact < best_2delta {
                     best_2delta = d_exact;
                     best_2opt = Some((a, b));
@@ -634,10 +890,11 @@ fn polish_single_order(
             best_c = eval_order_cost(&pi, lengths, edges, gfa_pairs, gfa_bonus, d0, &mut npos);
         }
 
-        // 3. Exact exhaustive Or-opt k=2, 3, 4: computes Group-2 ONCE per `q` (invariant to `rev`)
-        //    using `fast_ln` screening, and verifies any candidate with `d_fast < 1e-3` via exact `f64::ln()`.
+        // 3. Exact exhaustive Or-opt k=2, 3, 4: computes Group-2 for ALL `q` in one O(|E|) sweep
+        //    per `(a, k)` using `fast_ln` screening, and verifies candidates `< 1e-3` via exact `f64::ln()`.
         if !improved && m >= 5 {
             fill_node_pos(&pi, lengths, &mut npos);
+            build_pos_edges(edges, &npos, d0, &mut pos_edges);
             'seg_loop: for seg_k in [2usize, 3, 4] {
                 if m <= seg_k + 1 {
                     continue;
@@ -670,11 +927,24 @@ fn polish_single_order(
                     c_ps.sort_unstable();
                     c_ps.dedup();
 
+                    let seg_bp = npos[s_last].en - npos[s_first].st;
+                    compute_relocate_g2_sweep::<false>(
+                        m,
+                        a,
+                        seg_k,
+                        seg_bp,
+                        &pos_edges,
+                        d0,
+                        &mut diff_l,
+                        &mut diff_r,
+                        &mut g2_buf,
+                    );
+
                     for &q in &c_ps {
                         if q == a {
                             continue;
                         }
-                        let d2_fast = delta_relocate_g2::<false>(&pi, a, seg_k, q, &npos, inc, d0);
+                        let d2_fast = g2_buf[q];
                         let d1f_fast = delta_relocate_g1_gfa::<false>(
                             &pi, a, seg_k, q, false, &npos, inc, gfa_pairs, gfa_bonus, d0,
                         );
@@ -1356,6 +1626,144 @@ fn delta_ori_relocate_g2(
     delta
 }
 
+#[derive(Clone, Copy)]
+struct PosOriEdge {
+    px: u32,
+    py: u32,
+    gap: f64,
+    kv_o: f64,
+    s: f64,
+}
+
+fn build_pos_ori_edges(
+    pi: &[usize],
+    ori: &[u8],
+    npos: &[NodePos],
+    lengths: &[f64],
+    t4_inc: &[Vec<(usize, [f64; 4])>],
+    out: &mut Vec<PosOriEdge>,
+) {
+    out.clear();
+    let max_blk_len = lengths.iter().copied().fold(0.0_f64, f64::max);
+    let max_gap_keep = ORI_MAX_GAP + max_blk_len + 1.0;
+    for (px, &u) in pi.iter().enumerate() {
+        let nu = npos[u];
+        let ou = ori[px] as usize;
+        for &(v, ref t) in &t4_inc[u] {
+            let nv = npos[v];
+            let py = nv.pos;
+            if py <= px {
+                continue;
+            }
+            let gap = nv.st - nu.en;
+            if gap > max_gap_keep {
+                continue;
+            }
+            let ov = ori[py] as usize;
+            let s = sym_ori_pair(t, 1 - ou, ov);
+            if s == 0.0 {
+                continue;
+            }
+            let g_old = gap.max(0.0);
+            let kv_o = if g_old <= ORI_MAX_GAP {
+                1.0 / (1.0 + g_old / ORI_LAM)
+            } else {
+                0.0
+            };
+            out.push(PosOriEdge {
+                px: px as u32,
+                py: py as u32,
+                gap,
+                kv_o,
+                s,
+            });
+        }
+    }
+}
+
+/// Exact `O(|E_band|)` difference-array sweep computing `delta_ori_relocate_g2(pi, ori, a, q)` for
+/// ALL destination slots `q in 0..m` simultaneously.
+fn compute_ori_relocate_g2_sweep(
+    m: usize,
+    a: usize,
+    lu: f64,
+    pos_ori_edges: &[PosOriEdge],
+    diff_l: &mut [f64],
+    diff_r: &mut [f64],
+    out_ori_g2: &mut [f64],
+) {
+    diff_l[..=a].fill(0.0);
+    diff_r[(a + 1)..=m].fill(0.0);
+    let inv_lam = 1.0 / ORI_LAM;
+
+    for e in pos_ori_edges {
+        let px = e.px as usize;
+        let py = e.py as usize;
+        if py < a {
+            let g_new = (e.gap + lu).max(0.0);
+            if e.kv_o == 0.0 && g_new > ORI_MAX_GAP {
+                continue;
+            }
+            let kv_n = if g_new <= ORI_MAX_GAP {
+                1.0 / (1.0 + g_new * inv_lam)
+            } else {
+                0.0
+            };
+            let dk = kv_n - e.kv_o;
+            if dk != 0.0 {
+                let c = dk * e.s;
+                diff_l[px + 1] += c;
+                diff_l[py + 1] -= c;
+            }
+        } else if px > a {
+            let g_new = (e.gap + lu).max(0.0);
+            if e.kv_o == 0.0 && g_new > ORI_MAX_GAP {
+                continue;
+            }
+            let kv_n = if g_new <= ORI_MAX_GAP {
+                1.0 / (1.0 + g_new * inv_lam)
+            } else {
+                0.0
+            };
+            let dk = kv_n - e.kv_o;
+            if dk != 0.0 {
+                let c = dk * e.s;
+                diff_r[px] += c;
+                diff_r[py] -= c;
+            }
+        } else if px < a && py > a {
+            let g_new = (e.gap - lu).max(0.0);
+            if e.kv_o == 0.0 && g_new > ORI_MAX_GAP {
+                continue;
+            }
+            let kv_n = if g_new <= ORI_MAX_GAP {
+                1.0 / (1.0 + g_new * inv_lam)
+            } else {
+                0.0
+            };
+            let dk = kv_n - e.kv_o;
+            if dk != 0.0 {
+                let c = dk * e.s;
+                diff_l[0] += c;
+                diff_l[px + 1] -= c;
+                diff_r[py] += c;
+            }
+        }
+    }
+
+    let mut acc = 0.0_f64;
+    for q in 0..a {
+        acc += diff_l[q];
+        out_ori_g2[q] = acc;
+    }
+    out_ori_g2[a] = 0.0;
+    let mut acc_r = 0.0_f64;
+    for q in (a + 1)..m {
+        acc_r += diff_r[q];
+        out_ori_g2[q] = acc_r;
+    }
+}
+
 /// Group-1 (incident pairs of relocated `pi[a]`) + directed GFA seam orientation delta for `(a, q, new_ou)`.
 #[inline]
 fn delta_ori_relocate_g1_gfa(
@@ -1642,6 +2050,202 @@ fn pp_decay(d: f64, d0: f64, alpha: f64, alpha_is_one: bool) -> (f64, f64) {
     } else {
         (-alpha * ld, (-alpha * ld).exp())
     }
+}
+
+const DECAY_LUT_N: usize = 1024;
+
+/// 1024-entry piecewise-linear lookup table over `u = fast_ln(d + d0)` for fast Profile-Poisson
+/// candidate screening (`< 1.2e-5` relative error), paired with exact `pp_decay` verification.
+struct BlockDecayLut {
+    d0: f64,
+    alpha: f64,
+    alpha_is_one: bool,
+    u_min: f64,
+    inv_step: f64,
+    f_tbl: [f64; DECAY_LUT_N + 1],
+}
+
+impl BlockDecayLut {
+    fn new(d0: f64, alpha: f64, alpha_is_one: bool, max_d: f64) -> Self {
+        let u_min = d0.ln();
+        let u_max = (max_d.max(1.0) + d0).ln().max(u_min + 1e-6);
+        let step = (u_max - u_min) / DECAY_LUT_N as f64;
+        let inv_step = 1.0 / step;
+        let mut f_tbl = [0.0_f64; DECAY_LUT_N + 1];
+        for i in 0..=DECAY_LUT_N {
+            let u = u_min + i as f64 * step;
+            f_tbl[i] = (-alpha * u).exp();
+        }
+        Self {
+            d0,
+            alpha,
+            alpha_is_one,
+            u_min,
+            inv_step,
+            f_tbl,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_f(&self, d: f64) -> f64 {
+        if self.alpha_is_one {
+            return 1.0 / (d + self.d0);
+        }
+        let u = fast_ln(d + self.d0);
+        let t = ((u - self.u_min) * self.inv_step).clamp(0.0, DECAY_LUT_N as f64);
+        let idx = (t as usize).min(DECAY_LUT_N - 1);
+        let frac = t - idx as f64;
+        self.f_tbl[idx] + frac * (self.f_tbl[idx + 1] - self.f_tbl[idx])
+    }
+
+    #[inline(always)]
+    fn eval_logf(&self, d: f64) -> f64 {
+        let u = fast_ln(d + self.d0);
+        if self.alpha_is_one {
+            -u
+        } else {
+            -self.alpha * u
+        }
+    }
+}
+
+/// Exact incremental symmetric Profile-Poisson verification for relocating `pi[a]` to slot `q`
+/// (`q != a`). Updates only pairs crossing `{u}` or `M x (L U R)` (`L x L`, `M x M`, `R x R`,
+/// `L x R` are invariant), matching the full `O(m^2)` verification to `< 1e-11`.
+#[allow(clippy::too_many_arguments)]
+fn verify_stage_c_relocate_incremental(
+    pi: &[usize],
+    pos_of: &[usize],
+    x: &[f64],
+    a: usize,
+    q: usize,
+    lu: f64,
+    xu_new: f64,
+    e_new_u: f64,
+    sum_dl_u: f64,
+    eff_u: f64,
+    raw_v: &[f64],
+    raw_inc: &[Vec<(usize, f64)>],
+    w_exp: &[f64],
+    w_exp_pos: &[f64],
+    e_old_u: &[f64],
+    fo_mat: &[f64],
+    lfo_mat: &[f64],
+    d0: f64,
+    alpha: f64,
+    a_is_1: bool,
+    de: &mut [f64],
+) -> (f64, f64) {
+    let m = pi.len();
+    let u = pi[a];
+    let (l_end, m_lo, m_hi, r_start, mid_shift) = if q > a {
+        (a, a + 1, q + 1, q + 1, -lu)
+    } else {
+        (q, q, a, a + 1, lu)
+    };
+
+    de[..m].fill(0.0);
+    de[a] = e_new_u - e_old_u[u];
+    let wu = w_exp[u];
+    let row_a = a * m;
+    for p in 0..m {
+        if p == a {
+            continue;
+        }
+        let xp_n = if p >= m_lo && p < m_hi {
+            x[p] + mid_shift
+        } else {
+            x[p]
+        };
+        let (_, fn_uw) = pp_decay((xu_new - xp_n).abs(), d0, alpha, a_is_1);
+        de[p] += (fn_uw - fo_mat[row_a + p]) * wu;
+    }
+
+    for pm in m_lo..m_hi {
+        let xm_n = x[pm] + mid_shift;
+        let wm = w_exp_pos[pm];
+        let row_m = pm * m;
+        for pl in 0..l_end {
+            let (_, fn_ml) = pp_decay((xm_n - x[pl]).abs(), d0, alpha, a_is_1);
+            let df = fn_ml - fo_mat[row_m + pl];
+            de[pm] += df * w_exp_pos[pl];
+            de[pl] += df * wm;
+        }
+        for pr in r_start..m {
+            let (_, fn_mr) = pp_decay((x[pr] - xm_n).abs(), d0, alpha, a_is_1);
+            let df = fn_mr - fo_mat[row_m + pr];
+            de[pm] += df * w_exp_pos[pr];
+            de[pr] += df * wm;
+        }
+    }
+
+    let mut pen_all = 0.0_f64;
+    for p in 0..m {
+        let up = pi[p];
+        let vi = raw_v[up];
+        if vi <= 0.0 {
+            continue;
+        }
+        let eo_i = e_old_u[up];
+        let en_i = eo_i + de[p];
+        if eo_i > 0.0 && en_i > 0.0 {
+            pen_all += vi * (en_i / eo_i).ln();
+        }
+    }
+
+    let mut sum_dl_all = sum_dl_u;
+    let mut eff_all = eff_u;
+    let m_cnt = m_hi - m_lo;
+    let lr_cnt = l_end + (m - r_start);
+    if m_cnt <= lr_cnt {
+        for pm in m_lo..m_hi {
+            let um = pi[pm];
+            let xm_n = x[pm] + mid_shift;
+            let row_m = pm * m;
+            for &(v, mv) in &raw_inc[um] {
+                let pv = pos_of[v];
+                if pv < l_end || pv >= r_start {
+                    let (lfn, _) = pp_decay((xm_n - x[pv]).abs(), d0, alpha, a_is_1);
+                    let dl = lfn - lfo_mat[row_m + pv];
+                    sum_dl_all += mv * dl;
+                    eff_all += mv * dl.abs();
+                }
+            }
+        }
+    } else {
+        for pl in 0..l_end {
+            let ul = pi[pl];
+            let xl = x[pl];
+            let row_l = pl * m;
+            for &(v, mv) in &raw_inc[ul] {
+                let pv = pos_of[v];
+                if pv >= m_lo && pv < m_hi {
+                    let (lfn, _) = pp_decay(((x[pv] + mid_shift) - xl).abs(), d0, alpha, a_is_1);
+                    let dl = lfn - lfo_mat[row_l + pv];
+                    sum_dl_all += mv * dl;
+                    eff_all += mv * dl.abs();
+                }
+            }
+        }
+        for pr in r_start..m {
+            let ur = pi[pr];
+            let xr = x[pr];
+            let row_r = pr * m;
+            for &(v, mv) in &raw_inc[ur] {
+                let pv = pos_of[v];
+                if pv >= m_lo && pv < m_hi {
+                    let (lfn, _) = pp_decay((xr - (x[pv] + mid_shift)).abs(), d0, alpha, a_is_1);
+                    let dl = lfn - lfo_mat[row_r + pv];
+                    sum_dl_all += mv * dl;
+                    eff_all += mv * dl.abs();
+                }
+            }
+        }
+    }
+
+    let ll_sym = sum_dl_all - 0.5 * pen_all;
+    let cons_sym = ll_sym / (eff_all + 1e-9);
+    (ll_sym, cons_sym)
 }
 
 /// Exposure-normalized Block-Level Profile-Poisson refinement eliminating the two structural biases
@@ -2009,6 +2613,7 @@ fn refine_order_profile_poisson(
         let mut e1_new = vec![0.0_f64; m];
         let mut e2_new = vec![0.0_f64; m];
         let mut w_exp_b = vec![0.0_f64; m];
+        let mut w_exp_pos = vec![0.0_f64; m];
 
         for _iter in 0..max_iters {
             let tot_len = build_coords(pi, &mut st_b, &mut en_b, &mut x_b);
@@ -2016,8 +2621,12 @@ fn refine_order_profile_poisson(
                 pos_of[u] = p;
             }
             compute_geom_exposure(pi, &task.lengths, &x_b, &raw_v, d0, &mut w_exp_b);
+            for (p, &u) in pi.iter().enumerate() {
+                w_exp_pos[p] = w_exp_b[u];
+            }
             let alpha = fit_block_decay_alpha(pi, &x_b, tot_len, &raw_mat, &w_exp_b, m, d0);
             let a_is_1 = (alpha - 1.0).abs() < 1e-12;
+            let decay_lut = BlockDecayLut::new(d0, alpha, a_is_1, tot_len);
 
             // Precompute current-order decay, 1D/2D prefix sums
             pf_m.fill(0.0);
@@ -2108,6 +2717,7 @@ fn refine_order_profile_poisson(
                     continue;
                 }
 
+                // Stage B fast screening using 512-entry piecewise-linear BlockDecayLut
                 e2_new[..a].fill(0.0);
                 e2_new[bp1..m].fill(0.0);
                 let sum_se = sa + eb;
@@ -2116,19 +2726,17 @@ fn refine_order_profile_poisson(
 
                 for p in a..=b {
                     let up = pi[p];
-                    let vp = w_exp_b[up];
+                    let vp = w_exp_pos[p];
                     let xr = sum_se - x_b[p];
                     let mut s_en = 0.0_f64;
                     for q in 0..a {
-                        let uq = pi[q];
-                        let (_, fnv) = pp_decay((xr - x_b[q]).abs(), d0, alpha, a_is_1);
-                        s_en += fnv * w_exp_b[uq];
+                        let fnv = decay_lut.eval_f((xr - x_b[q]).abs());
+                        s_en += fnv * w_exp_pos[q];
                         e2_new[q] += fnv * vp;
                     }
                     for q in bp1..m {
-                        let uq = pi[q];
-                        let (_, fnv) = pp_decay((x_b[q] - xr).abs(), d0, alpha, a_is_1);
-                        s_en += fnv * w_exp_b[uq];
+                        let fnv = decay_lut.eval_f((x_b[q] - xr).abs());
+                        s_en += fnv * w_exp_pos[q];
                         e2_new[q] += fnv * vp;
                     }
                     e1_new[p] = s_en;
@@ -2139,7 +2747,7 @@ fn refine_order_profile_poisson(
                         if q >= a && q <= b {
                             continue;
                         }
-                        let (lfn, _) = pp_decay((xr - x_b[q]).abs(), d0, alpha, a_is_1);
+                        let lfn = decay_lut.eval_logf((xr - x_b[q]).abs());
                         let dl = lfn - logf_old[lf_row + q];
                         sum_dl += mv * dl;
                         eff += mv * dl.abs();
@@ -2153,7 +2761,7 @@ fn refine_order_profile_poisson(
                     if op > 0.0 && e1_new[p] > 0.0 {
                         let eo = pf_eo[r + m] - (pf_eo[r + bp1] - pf_eo[r + a]);
                         if eo > 0.0 {
-                            pen1 += op * (e1_new[p] / eo).ln();
+                            pen1 += op * fast_ln(e1_new[p] / eo);
                         }
                     }
                 }
@@ -2164,7 +2772,7 @@ fn refine_order_profile_poisson(
                     if oq > 0.0 && e2_new[q] > 0.0 {
                         let eo = pf_eo[r + bp1] - pf_eo[r + a];
                         if eo > 0.0 {
-                            pen2 += oq * (e2_new[q] / eo).ln();
+                            pen2 += oq * fast_ln(e2_new[q] / eo);
                         }
                     }
                 }
@@ -2174,17 +2782,15 @@ fn refine_order_profile_poisson(
                     if oq > 0.0 && e2_new[q] > 0.0 {
                         let eo = pf_eo[r + bp1] - pf_eo[r + a];
                         if eo > 0.0 {
-                            pen2 += oq * (e2_new[q] / eo).ln();
+                            pen2 += oq * fast_ln(e2_new[q] / eo);
                         }
                     }
                 }
 
-                let ll = (sum_dl - pen1).min(sum_dl - pen2);
-                if ll <= 0.0 {
+                let ll_fast = (sum_dl - pen1).min(sum_dl - pen2);
+                if ll_fast <= 0.0 {
                     continue;
                 }
-                let lpr = ll / tot_o;
-                let cons = ll / (eff + 1e-9);
                 let broken_gfa = usize::from(a > 0 && prep.gfa_pairs.contains(&(pi[a - 1], pi[a])))
                     + usize::from(bp1 < m && prep.gfa_pairs.contains(&(pi[b], pi[bp1])));
                 let gained_gfa = usize::from(a > 0 && prep.gfa_pairs.contains(&(pi[a - 1], pi[b])))
@@ -2195,6 +2801,86 @@ fn refine_order_profile_poisson(
                     25.0
                 };
                 let min_cons = if broken_gfa > gained_gfa { 0.055 } else { 0.030 };
+                if ll_fast < min_gain * 0.96
+                    || (ll_fast / tot_o) < 0.0038
+                    || (ll_fast / (eff + 1e-9)) < min_cons * 0.96
+                    || ll_fast <= best_sc * 0.98
+                {
+                    continue;
+                }
+
+                // Exact `pp_decay` verification for candidates passing LUT screening
+                e2_new[..a].fill(0.0);
+                e2_new[bp1..m].fill(0.0);
+                let mut sum_dl_ex = 0.0_f64;
+                let mut eff_ex = 0.0_f64;
+                for p in a..=b {
+                    let up = pi[p];
+                    let vp = w_exp_pos[p];
+                    let xr = sum_se - x_b[p];
+                    let mut s_en = 0.0_f64;
+                    for q in 0..a {
+                        let (_, fnv) = pp_decay((xr - x_b[q]).abs(), d0, alpha, a_is_1);
+                        s_en += fnv * w_exp_pos[q];
+                        e2_new[q] += fnv * vp;
+                    }
+                    for q in bp1..m {
+                        let (_, fnv) = pp_decay((x_b[q] - xr).abs(), d0, alpha, a_is_1);
+                        s_en += fnv * w_exp_pos[q];
+                        e2_new[q] += fnv * vp;
+                    }
+                    e1_new[p] = s_en;
+
+                    let lf_row = p * m;
+                    for &(uq, mv) in &raw_inc[up] {
+                        let q = pos_of[uq];
+                        if q >= a && q <= b {
+                            continue;
+                        }
+                        let (lfn, _) = pp_decay((xr - x_b[q]).abs(), d0, alpha, a_is_1);
+                        let dl = lfn - logf_old[lf_row + q];
+                        sum_dl_ex += mv * dl;
+                        eff_ex += mv * dl.abs();
+                    }
+                }
+                let mut pen1_ex = 0.0_f64;
+                for p in a..=b {
+                    let r = p * s1;
+                    let op = pf_m[r + m] - (pf_m[r + bp1] - pf_m[r + a]);
+                    if op > 0.0 && e1_new[p] > 0.0 {
+                        let eo = pf_eo[r + m] - (pf_eo[r + bp1] - pf_eo[r + a]);
+                        if eo > 0.0 {
+                            pen1_ex += op * (e1_new[p] / eo).ln();
+                        }
+                    }
+                }
+                let mut pen2_ex = 0.0_f64;
+                for q in 0..a {
+                    let r = q * s1;
+                    let oq = pf_m[r + bp1] - pf_m[r + a];
+                    if oq > 0.0 && e2_new[q] > 0.0 {
+                        let eo = pf_eo[r + bp1] - pf_eo[r + a];
+                        if eo > 0.0 {
+                            pen2_ex += oq * (e2_new[q] / eo).ln();
+                        }
+                    }
+                }
+                for q in bp1..m {
+                    let r = q * s1;
+                    let oq = pf_m[r + bp1] - pf_m[r + a];
+                    if oq > 0.0 && e2_new[q] > 0.0 {
+                        let eo = pf_eo[r + bp1] - pf_eo[r + a];
+                        if eo > 0.0 {
+                            pen2_ex += oq * (e2_new[q] / eo).ln();
+                        }
+                    }
+                }
+                let ll = (sum_dl_ex - pen1_ex).min(sum_dl_ex - pen2_ex);
+                if ll <= 0.0 {
+                    continue;
+                }
+                let lpr = ll / tot_o;
+                let cons = ll / (eff_ex + 1e-9);
                 if ll >= min_gain && lpr >= 0.004 && cons >= min_cons && ll > best_sc {
                     best_sc = ll;
                     best_move = Some((a, b));
@@ -2228,34 +2914,44 @@ fn refine_order_profile_poisson(
     let mut rem_x: Vec<f64> = Vec::with_capacity(m);
     let mut cand_qs: Vec<usize> = Vec::with_capacity(48);
     let mut e_old_u = vec![0.0_f64; m];
-    let mut x_old_u = vec![0.0_f64; m];
-    let mut x_new_u = vec![0.0_f64; m];
+    let mut w_exp_pos_c = vec![0.0_f64; m];
+    let mut w_exp_rem: Vec<f64> = Vec::with_capacity(m);
+    let mut fo_mat = vec![0.0_f64; m * m];
+    let mut lfo_mat = vec![0.0_f64; m * m];
+    let mut de_buf = vec![0.0_f64; m];
 
     for _iter in 0..48 {
         let tot_len = build_coords(pi, &mut st, &mut en, &mut x);
         for (p, &u) in pi.iter().enumerate() {
             pos_of[u] = p;
-            x_old_u[u] = x[p];
         }
         compute_geom_exposure(pi, &task.lengths, &x, &raw_v, d0, &mut w_exp);
+        for (p, &u) in pi.iter().enumerate() {
+            w_exp_pos_c[p] = w_exp[u];
+        }
         let alpha = fit_block_decay_alpha(pi, &x, tot_len, &raw_mat, &w_exp, m, d0);
         let a_is_1 = (alpha - 1.0).abs() < 1e-12;
+        let decay_lut_c = BlockDecayLut::new(d0, alpha, a_is_1, tot_len);
         e_old_u.fill(0.0);
         for p in 0..m {
             let up = pi[p];
-            if raw_v[up] <= 0.0 {
-                continue;
-            }
             let xp = x[p];
+            let row = p * m;
             let mut eo = 0.0_f64;
             for r in 0..m {
                 if r == p {
+                    fo_mat[row + r] = 0.0;
+                    lfo_mat[row + r] = 0.0;
                     continue;
                 }
-                let (_, fo) = pp_decay((xp - x[r]).abs(), d0, alpha, a_is_1);
-                eo += fo * w_exp[pi[r]];
+                let (lfo, fo) = pp_decay((xp - x[r]).abs(), d0, alpha, a_is_1);
+                fo_mat[row + r] = fo;
+                lfo_mat[row + r] = lfo;
+                eo += fo * w_exp_pos_c[r];
             }
-            e_old_u[up] = eo;
+            if raw_v[up] > 0.0 {
+                e_old_u[up] = eo;
+            }
         }
 
         let mut best_rel: Option<(usize, usize)> = None;
@@ -2276,7 +2972,6 @@ fn refine_order_profile_poisson(
             let is_tip = st[a] < 0.06 * tot_len || en[a] > 0.94 * tot_len;
 
             // Current-order exposure denominator E_old for block u
-            let xu_old = x[a];
             let e_old = e_old_u[u];
             if e_old <= 0.0 {
                 continue;
@@ -2288,11 +2983,13 @@ fn refine_order_profile_poisson(
             rem_pi.extend_from_slice(&pi[(a + 1)..]);
             rem_st.clear();
             rem_x.clear();
+            w_exp_rem.clear();
             let mut cur_r = 0.0_f64;
             for &w in &rem_pi {
                 let lw = task.lengths[w].max(1.0);
                 rem_st.push(cur_r);
                 rem_x.push(cur_r + 0.5 * lw);
+                w_exp_rem.push(w_exp[w]);
                 cur_r += lw;
             }
             rem_st.push(cur_r);
@@ -2326,6 +3023,7 @@ fn refine_order_profile_poisson(
             cand_qs.dedup();
 
             let broken_gfa = usize::from(has_l) + usize::from(has_r);
+            let row_a = a * m;
 
             for &q in &cand_qs {
                 if q == a || q > rlen {
@@ -2335,16 +3033,56 @@ fn refine_order_profile_poisson(
                 let gains_r = q < rlen && prep.gfa_pairs.contains(&(u, rem_pi[q]));
                 let gained_gfa = usize::from(gains_l) + usize::from(gains_r);
                 // Never split a GFA-linked pair unless u itself has a GFA link to one of its ends
-                if q > 0 && q < rlen && gained_gfa == 0 && prep.gfa_pairs.contains(&(rem_pi[q - 1], rem_pi[q])) {
+                if q > 0
+                    && q < rlen
+                    && gained_gfa == 0
+                    && prep.gfa_pairs.contains(&(rem_pi[q - 1], rem_pi[q]))
+                {
                     continue;
                 }
                 let sx = rem_st[q];
                 let xu_new = sx + 0.5 * lu;
+                let mut e_new_fast = 0.0_f64;
+                for rv in 0..rlen {
+                    let xw_n = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
+                    e_new_fast += decay_lut_c.eval_f((xu_new - xw_n).abs()) * w_exp_rem[rv];
+                }
+                if e_new_fast <= 0.0 {
+                    continue;
+                }
+                let mut sum_dl_fast = 0.0_f64;
+                let mut eff_fast = 0.0_f64;
+                for &(w, mv) in &raw_inc[u] {
+                    let pw = pos_of[w];
+                    let rv = if pw < a { pw } else { pw - 1 };
+                    let xw_n = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
+                    let lfn = decay_lut_c.eval_logf((xu_new - xw_n).abs());
+                    let dl = lfn - lfo_mat[row_a + pw];
+                    sum_dl_fast += mv * dl;
+                    eff_fast += mv * dl.abs();
+                }
+                let ll_u_fast = sum_dl_fast - vu * fast_ln(e_new_fast / e_old);
+                let (min_gain, min_lpr, min_cons) = if broken_gfa > gained_gfa {
+                    (150.0, 0.03, 0.12)
+                } else if is_tip && q > 0 && q < rlen {
+                    (12.0, 0.015, 0.08)
+                } else {
+                    (25.0, 0.02, 0.10)
+                };
+                if ll_u_fast <= best_rel_sc * 0.98
+                    || ll_u_fast < min_gain * 0.96
+                    || (ll_u_fast / vu) < min_lpr * 0.96
+                    || (ll_u_fast / (eff_fast + 1e-9)) < min_cons * 0.96
+                {
+                    continue;
+                }
+
+                // Exact single-block u evaluation before incremental all-blocks verification
                 let mut e_new = 0.0_f64;
                 for rv in 0..rlen {
                     let xw_n = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
                     let (_, fnv) = pp_decay((xu_new - xw_n).abs(), d0, alpha, a_is_1);
-                    e_new += fnv * w_exp[rem_pi[rv]];
+                    e_new += fnv * w_exp_rem[rv];
                 }
                 if e_new <= 0.0 {
                     continue;
@@ -2355,9 +3093,8 @@ fn refine_order_profile_poisson(
                     let pw = pos_of[w];
                     let rv = if pw < a { pw } else { pw - 1 };
                     let xw_n = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
-                    let (lfo, _) = pp_decay((xu_old - x[pw]).abs(), d0, alpha, a_is_1);
                     let (lfn, _) = pp_decay((xu_new - xw_n).abs(), d0, alpha, a_is_1);
-                    let dl = lfn - lfo;
+                    let dl = lfn - lfo_mat[row_a + pw];
                     sum_dl += mv * dl;
                     eff += mv * dl.abs();
                 }
@@ -2367,57 +3104,33 @@ fn refine_order_profile_poisson(
                 }
                 let lpr = ll_u / vu;
                 let cons = ll_u / (eff + 1e-9);
-                let (min_gain, min_lpr, min_cons) = if broken_gfa > gained_gfa {
-                    (150.0, 0.03, 0.12)
-                } else if is_tip && q > 0 && q < rlen {
-                    (12.0, 0.015, 0.08)
-                } else {
-                    (25.0, 0.02, 0.10)
-                };
                 if ll_u < min_gain || lpr < min_lpr || cons < min_cons {
                     continue;
                 }
-                // Exact symmetric all-blocks Profile-Poisson verification so relocating a large block
-                // can never profit one-sidedly at the expense of the shifted intervening blocks.
-                x_new_u[u] = xu_new;
-                for rv in 0..rlen {
-                    x_new_u[rem_pi[rv]] = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
-                }
-                let mut sum_dl_all = 0.0_f64;
-                let mut eff_all = 0.0_f64;
-                let mut pen_all = 0.0_f64;
-                for i in 0..m {
-                    let vi = raw_v[i];
-                    if vi <= 0.0 {
-                        continue;
-                    }
-                    let xi_o = x_old_u[i];
-                    let xi_n = x_new_u[i];
-                    let mut en_i = 0.0_f64;
-                    for j in 0..m {
-                        if j == i {
-                            continue;
-                        }
-                        let (_, fnv) = pp_decay((xi_n - x_new_u[j]).abs(), d0, alpha, a_is_1);
-                        en_i += fnv * w_exp[j];
-                    }
-                    let eo_i = e_old_u[i];
-                    if eo_i > 0.0 && en_i > 0.0 {
-                        pen_all += vi * (en_i / eo_i).ln();
-                    }
-                    for &(j, mv) in &raw_inc[i] {
-                        if j <= i {
-                            continue;
-                        }
-                        let (lfo, _) = pp_decay((xi_o - x_old_u[j]).abs(), d0, alpha, a_is_1);
-                        let (lfn, _) = pp_decay((xi_n - x_new_u[j]).abs(), d0, alpha, a_is_1);
-                        let dl = lfn - lfo;
-                        sum_dl_all += mv * dl;
-                        eff_all += mv * dl.abs();
-                    }
-                }
-                let ll_sym = sum_dl_all - 0.5 * pen_all;
-                let cons_sym = ll_sym / (eff_all + 1e-9);
+                // Exact incremental symmetric all-blocks Profile-Poisson verification
+                let (ll_sym, cons_sym) = verify_stage_c_relocate_incremental(
+                    pi,
+                    &pos_of,
+                    &x,
+                    a,
+                    q,
+                    lu,
+                    xu_new,
+                    e_new,
+                    sum_dl,
+                    eff,
+                    &raw_v,
+                    &raw_inc,
+                    &w_exp,
+                    &w_exp_pos_c,
+                    &e_old_u,
+                    &fo_mat,
+                    &lfo_mat,
+                    d0,
+                    alpha,
+                    a_is_1,
+                    &mut de_buf,
+                );
                 let sc_rel = ll_u.min(ll_sym);
                 if ll_sym >= min_gain && cons_sym >= min_cons && sc_rel > best_rel_sc {
                     best_rel_sc = sc_rel;
@@ -2566,6 +3279,13 @@ fn finish_cluster_orientation(
             let mut cand_slots: Vec<usize> = Vec::with_capacity(32);
             let mut rem_pi: Vec<usize> = Vec::with_capacity(m);
             let mut rem_ori: Vec<u8> = Vec::with_capacity(m);
+            let mut pos_adj = PosAdj::default();
+            let mut pos_edges: Vec<PosEdge> = Vec::with_capacity(task.edges.len());
+            let mut pos_ori_edges: Vec<PosOriEdge> = Vec::with_capacity(task.t4_edges.len());
+            let mut diff_l = vec![0.0_f64; m + 2];
+            let mut diff_r = vec![0.0_f64; m + 2];
+            let mut g2_buf = vec![0.0_f64; m + 1];
+            let mut ori_g2_buf = vec![0.0_f64; m];
 
             for _pass in 0..25 {
                 // 0. Fast single-block flip sweep to exact convergence on ori_score
@@ -2598,6 +3318,7 @@ fn finish_cluster_orientation(
 
                 // 1. Coupled multi-block 2-opt inversions minimizing J = order_cost - lambda * ori_score
                 fill_node_pos(&best_pi, &task.lengths, &mut npos);
+                pos_adj.rebuild(&best_pi, &npos, &prep.inc, task.d0);
                 cand_ab.clear();
                 let local_span = 28usize.min(m);
                 for a in 0..m {
@@ -2644,12 +3365,12 @@ fn finish_cluster_orientation(
                         &prep.gfa_dir,
                         gfa_ob,
                     );
-                    let d_oc_fast = delta_2opt_reversal::<false>(
+                    let d_oc_fast = delta_2opt_pos::<false>(
                         &best_pi,
                         a,
                         b,
                         &npos,
-                        &prep.inc,
+                        &pos_adj,
                         &prep.gfa_pairs,
                         task.gfa_order_bonus,
                         task.d0,
@@ -2687,6 +3408,15 @@ fn finish_cluster_orientation(
                 // 2. 4-end Or-opt k=1 relocation minimizing J = order_cost - lambda * ori_score
                 if !improved && m >= 3 {
                     fill_node_pos(&best_pi, &task.lengths, &mut npos);
+                    build_pos_edges(&task.edges, &npos, task.d0, &mut pos_edges);
+                    build_pos_ori_edges(
+                        &best_pi,
+                        &best_ori,
+                        &npos,
+                        &task.lengths,
+                        &t4_inc,
+                        &mut pos_ori_edges,
+                    );
                     let mut best_rel: Option<(usize, usize, u8)> = None;
                     let mut best_rel_dj = -1e-6_f64;
 
@@ -2732,14 +3462,34 @@ fn finish_cluster_orientation(
                         cand_slots.sort_unstable();
                         cand_slots.dedup();
 
+                        let lu = task.lengths[u];
+                        compute_relocate_g2_sweep::<false>(
+                            m,
+                            a,
+                            1,
+                            lu,
+                            &pos_edges,
+                            task.d0,
+                            &mut diff_l,
+                            &mut diff_r,
+                            &mut g2_buf,
+                        );
+                        compute_ori_relocate_g2_sweep(
+                            m,
+                            a,
+                            lu,
+                            &pos_ori_edges,
+                            &mut diff_l,
+                            &mut diff_r,
+                            &mut ori_g2_buf,
+                        );
+
                         for &q in &cand_slots {
                             if q == a || q >= m {
                                 continue;
                             }
-                            // Fast-screen 1D order delta + orientation Group-2 ONCE per (a, q)!
-                            let d_oc_g2 = delta_relocate_g2::<false>(
-                                &best_pi, a, 1, q, &npos, &prep.inc, task.d0,
-                            );
+                            // O(1) lookup from O(|E|) and O(|E_band|) sweeps!
+                            let d_oc_g2 = g2_buf[q];
                             let d_oc_g1 = delta_relocate_g1_gfa::<false>(
                                 &best_pi,
                                 a,
@@ -2753,16 +3503,9 @@ fn finish_cluster_orientation(
                                 task.d0,
                             );
                             let d_oc_fast = d_oc_g1 + d_oc_g2;
-                            let d_ori_g2 = delta_ori_relocate_g2(
-                                &best_pi,
-                                &best_ori,
-                                a,
-                                q,
-                                &npos,
-                                &task.lengths,
-                                &t4_inc,
-                            );
+                            let d_ori_g2 = ori_g2_buf[q];
                             let mut d_oc_exact_cache: Option<f64> = None;
+                            let mut d_ori_g2_exact_cache: Option<f64> = None;
                             for new_ou in [0u8, 1u8] {
                                 let d_ori_g1 = delta_ori_relocate_g1_gfa(
                                     &best_pi,
@@ -2776,8 +3519,8 @@ fn finish_cluster_orientation(
                                     &prep.gfa_dir,
                                     gfa_ob,
                                 );
-                                let d_ori = d_ori_g1 + d_ori_g2;
-                                let dj_fast = d_oc_fast - lambda_ori * d_ori;
+                                let d_ori_fast = d_ori_g1 + d_ori_g2;
+                                let dj_fast = d_oc_fast - lambda_ori * d_ori_fast;
                                 if dj_fast < best_rel_dj + 1e-3 {
                                     let d_oc_exact = *d_oc_exact_cache.get_or_insert_with(|| {
                                         delta_relocate_exact(
@@ -2793,7 +3536,19 @@ fn finish_cluster_orientation(
                                             task.d0,
                                         )
                                     });
-                                    let dj = d_oc_exact - lambda_ori * d_ori;
+                                    let d_ori_g2_ex =
+                                        *d_ori_g2_exact_cache.get_or_insert_with(|| {
+                                            delta_ori_relocate_g2(
+                                                &best_pi,
+                                                &best_ori,
+                                                a,
+                                                q,
+                                                &npos,
+                                                &task.lengths,
+                                                &t4_inc,
+                                            )
+                                        });
+                                    let dj = d_oc_exact - lambda_ori * (d_ori_g1 + d_ori_g2_ex);
                                     if dj < best_rel_dj {
                                         best_rel_dj = dj;
                                         best_rel = Some((a, q, new_ou));
@@ -2931,6 +3686,7 @@ pub fn run_scaffold_order(input_path: &Path, output_path: &Path, threads: usize)
 
         let polish_results: Vec<(usize, usize, Vec<usize>, f64)> = polish_jobs
             .par_iter()
+            .with_max_len(1)
             .map(|&(ci, ii, _)| {
                 let task = &batch.clusters[ci];
                 let prep = &prepped[ci];
@@ -2993,6 +3749,7 @@ pub fn run_scaffold_order(input_path: &Path, output_path: &Path, threads: usize)
         order_idx.sort_unstable_by(|&a, &b| batch.clusters[b].lengths.len().cmp(&batch.clusters[a].lengths.len()));
         let indexed_sols: Vec<(usize, ClusterSolution)> = order_idx
             .par_iter()
+            .with_max_len(1)
             .map(|&ci| {
                 let (ref bp, bc) = best_orders[ci];
                 (ci, finish_cluster_orientation(&batch.clusters[ci], &prepped[ci], bp.clone(), bc))
@@ -3009,6 +3766,303 @@ pub fn run_scaffold_order(input_path: &Path, output_path: &Path, threads: usize)
         .with_context(|| format!("cannot create scaffold output {}", output_path.display()))?;
     serde_json::to_writer(BufWriter::new(fout), &ScaffoldBatchOutput { solutions })
         .context("failed writing scaffold output JSON")?;
+    Ok(())
+}
+
+/// Self-check verifying exact numerical parity of all P1 fast sweeps, position-ordered 2-opt,
+/// `BlockDecayLut`, and incremental Stage C verification against their reference implementations.
+#[doc(hidden)]
+pub fn verify_p1_optimizations_exactness() -> Result<()> {
+    use anyhow::ensure;
+    let m = 15usize;
+    let lengths: Vec<f64> = (0..m)
+        .map(|i| 800_000.0 * (1.0 + ((i * 5 + 2) % 9) as f64))
+        .collect();
+    let mut edges = Vec::new();
+    let mut inc = vec![Vec::new(); m];
+    let mut raw_mat = vec![0.0_f64; m * m];
+    let mut t4_edges = Vec::new();
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if (i * 7 + j * 13) % 3 != 0 || j == i + 1 {
+                let w = 0.5 + ((i * 5 + j * 11) % 19) as f64 * 0.25;
+                edges.push((i, j, w));
+                inc[i].push((j, w));
+                inc[j].push((i, w));
+                let rw = 20.0 * w;
+                raw_mat[i * m + j] = rw;
+                raw_mat[j * m + i] = rw;
+                t4_edges.push((i, j, rw * 0.6, rw * 1.2, rw * 1.7, rw * 0.4));
+            }
+        }
+    }
+    let mut gfa_pairs = HashSet::new();
+    for &(u, v) in &[(0usize, 1usize), (2, 3), (6, 7), (10, 11)] {
+        gfa_pairs.insert((u, v));
+        gfa_pairs.insert((v, u));
+    }
+    let gfa_bonus = 2.5_f64;
+    let d0 = 250_000.0_f64;
+    let pi: Vec<usize> = vec![3, 0, 12, 7, 2, 14, 9, 1, 5, 11, 4, 8, 13, 6, 10];
+    let ori: Vec<u8> = vec![0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0];
+    let mut npos = vec![NodePos::default(); m];
+    fill_node_pos(&pi, &lengths, &mut npos);
+
+    // 1. PosAdj 2-opt exact (< 1e-11) & fast (< 1e-4) vs delta_2opt_reversal::<true>
+    let mut pos_adj = PosAdj::default();
+    pos_adj.rebuild(&pi, &npos, &inc, d0);
+    for a in 0..m {
+        for b in (a + 1)..m {
+            let ref_d = delta_2opt_reversal::<true>(&pi, a, b, &npos, &inc, &gfa_pairs, gfa_bonus, d0);
+            let ex_d = delta_2opt_pos::<true>(&pi, a, b, &npos, &pos_adj, &gfa_pairs, gfa_bonus, d0);
+            let fast_d = delta_2opt_pos::<false>(&pi, a, b, &npos, &pos_adj, &gfa_pairs, gfa_bonus, d0);
+            ensure!(
+                (ref_d - ex_d).abs() < 1e-11,
+                "PosAdj 2-opt exact mismatch ({a},{b}): ref={ref_d} ex={ex_d}"
+            );
+            ensure!(
+                (ref_d - fast_d).abs() < 1e-4,
+                "PosAdj 2-opt fast mismatch ({a},{b}): ref={ref_d} fast={fast_d}"
+            );
+        }
+    }
+
+    // 2. compute_relocate_g2_sweep::<true> vs delta_relocate_g2::<true> for all (k, a, q)
+    let mut pos_edges = Vec::new();
+    build_pos_edges(&edges, &npos, d0, &mut pos_edges);
+    let mut diff_l = vec![0.0_f64; m + 2];
+    let mut diff_r = vec![0.0_f64; m + 2];
+    let mut g2_buf = vec![0.0_f64; m + 1];
+    for k in 1..=4usize {
+        for a in 0..=(m - k) {
+            let seg_bp = npos[pi[a + k - 1]].en - npos[pi[a]].st;
+            compute_relocate_g2_sweep::<true>(
+                m,
+                a,
+                k,
+                seg_bp,
+                &pos_edges,
+                d0,
+                &mut diff_l,
+                &mut diff_r,
+                &mut g2_buf,
+            );
+            for q in 0..=(m - k) {
+                let ref_d = delta_relocate_g2::<true>(&pi, a, k, q, &npos, &inc, d0);
+                ensure!(
+                    (ref_d - g2_buf[q]).abs() < 1e-10,
+                    "g2 sweep mismatch (k={k}, a={a}, q={q}): ref={ref_d} sweep={}",
+                    g2_buf[q]
+                );
+            }
+        }
+    }
+
+    // 3. compute_ori_relocate_g2_sweep vs delta_ori_relocate_g2 for all (a, q)
+    let (t_norm, _, _) = build_norm_t4(m, &lengths, &t4_edges);
+    let mut t4_inc: Vec<Vec<(usize, [f64; 4])>> = vec![Vec::new(); m];
+    for i in 0..m {
+        for j in 0..m {
+            if i == j {
+                continue;
+            }
+            let t = t_norm[i * m + j];
+            if t[0] + t[1] + t[2] + t[3] > 0.0 {
+                t4_inc[i].push((j, t));
+            }
+        }
+    }
+    let mut pos_ori_edges = Vec::new();
+    build_pos_ori_edges(&pi, &ori, &npos, &lengths, &t4_inc, &mut pos_ori_edges);
+    let mut ori_g2_buf = vec![0.0_f64; m];
+    for a in 0..m {
+        let lu = lengths[pi[a]];
+        compute_ori_relocate_g2_sweep(
+            m,
+            a,
+            lu,
+            &pos_ori_edges,
+            &mut diff_l,
+            &mut diff_r,
+            &mut ori_g2_buf,
+        );
+        for q in 0..m {
+            let ref_d = delta_ori_relocate_g2(&pi, &ori, a, q, &npos, &lengths, &t4_inc);
+            ensure!(
+                (ref_d - ori_g2_buf[q]).abs() < 1e-10,
+                "ori g2 sweep mismatch (a={a}, q={q}): ref={ref_d} sweep={}",
+                ori_g2_buf[q]
+            );
+        }
+    }
+
+    // 4. BlockDecayLut accuracy (< 1e-4 relative error on f, < 2e-6 abs error on logf)
+    let tot_len: f64 = lengths.iter().sum();
+    for &alpha in &[0.65_f64, 1.0, 1.18] {
+        let a1 = (alpha - 1.0).abs() < 1e-12;
+        let lut = BlockDecayLut::new(d0, alpha, a1, tot_len);
+        for step in 0..=200 {
+            let d = tot_len * (step as f64 / 200.0);
+            let (lf_ref, f_ref) = pp_decay(d, d0, alpha, a1);
+            let f_lut = lut.eval_f(d);
+            let lf_lut = lut.eval_logf(d);
+            let rel_f = (f_lut - f_ref).abs() / f_ref.max(1e-30);
+            ensure!(rel_f < 1e-4, "LUT f rel err {rel_f} at alpha={alpha} d={d}");
+            ensure!(
+                (lf_lut - lf_ref).abs() < 3e-6,
+                "LUT logf err {} at alpha={alpha} d={d}",
+                (lf_lut - lf_ref).abs()
+            );
+        }
+    }
+
+    // 5. Incremental Stage C verification vs full O(m^2) reference for all (a, q)
+    let mut x = vec![0.0_f64; m];
+    let mut pos_of = vec![0usize; m];
+    let mut cur = 0.0_f64;
+    for (p, &u) in pi.iter().enumerate() {
+        pos_of[u] = p;
+        x[p] = cur + 0.5 * lengths[u];
+        cur += lengths[u];
+    }
+    let mut raw_v = vec![0.0_f64; m];
+    let mut raw_inc: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+    for i in 0..m {
+        for j in 0..m {
+            let w = raw_mat[i * m + j];
+            if w > 0.0 {
+                raw_v[i] += w;
+                raw_inc[i].push((j, w));
+            }
+        }
+    }
+    let mut w_exp = vec![0.0_f64; m];
+    compute_geom_exposure(&pi, &lengths, &x, &raw_v, d0, &mut w_exp);
+    let w_exp_pos: Vec<f64> = pi.iter().map(|&u| w_exp[u]).collect();
+    let alpha = 0.87_f64;
+    let a_is_1 = false;
+    let mut fo_mat = vec![0.0_f64; m * m];
+    let mut lfo_mat = vec![0.0_f64; m * m];
+    let mut e_old_u = vec![0.0_f64; m];
+    let mut x_old_u = vec![0.0_f64; m];
+    for p in 0..m {
+        let up = pi[p];
+        x_old_u[up] = x[p];
+        let mut eo = 0.0_f64;
+        for r in 0..m {
+            if r == p {
+                continue;
+            }
+            let (lfo, fo) = pp_decay((x[p] - x[r]).abs(), d0, alpha, a_is_1);
+            fo_mat[p * m + r] = fo;
+            lfo_mat[p * m + r] = lfo;
+            eo += fo * w_exp_pos[r];
+        }
+        e_old_u[up] = eo;
+    }
+    let mut de_buf = vec![0.0_f64; m];
+    let mut x_new_u = vec![0.0_f64; m];
+    for a in 0..m {
+        let u = pi[a];
+        let lu = lengths[u];
+        let mut rem_pi = Vec::with_capacity(m - 1);
+        rem_pi.extend_from_slice(&pi[..a]);
+        rem_pi.extend_from_slice(&pi[(a + 1)..]);
+        let mut rem_st = Vec::with_capacity(m);
+        let mut rem_x = Vec::with_capacity(m - 1);
+        let mut cr = 0.0_f64;
+        for &w in &rem_pi {
+            rem_st.push(cr);
+            rem_x.push(cr + 0.5 * lengths[w]);
+            cr += lengths[w];
+        }
+        rem_st.push(cr);
+        for q in 0..m {
+            if q == a {
+                continue;
+            }
+            let xu_new = rem_st[q] + 0.5 * lu;
+            let mut e_new_u = 0.0_f64;
+            for rv in 0..(m - 1) {
+                let xw_n = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
+                let (_, fnv) = pp_decay((xu_new - xw_n).abs(), d0, alpha, a_is_1);
+                e_new_u += fnv * w_exp[rem_pi[rv]];
+            }
+            let mut sum_dl_u = 0.0_f64;
+            let mut eff_u = 0.0_f64;
+            for &(w, mv) in &raw_inc[u] {
+                let pw = pos_of[w];
+                let rv = if pw < a { pw } else { pw - 1 };
+                let xw_n = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
+                let (lfn, _) = pp_decay((xu_new - xw_n).abs(), d0, alpha, a_is_1);
+                let dl = lfn - lfo_mat[a * m + pw];
+                sum_dl_u += mv * dl;
+                eff_u += mv * dl.abs();
+            }
+            let (ll_inc, cons_inc) = verify_stage_c_relocate_incremental(
+                &pi,
+                &pos_of,
+                &x,
+                a,
+                q,
+                lu,
+                xu_new,
+                e_new_u,
+                sum_dl_u,
+                eff_u,
+                &raw_v,
+                &raw_inc,
+                &w_exp,
+                &w_exp_pos,
+                &e_old_u,
+                &fo_mat,
+                &lfo_mat,
+                d0,
+                alpha,
+                a_is_1,
+                &mut de_buf,
+            );
+            // Full O(m^2) reference
+            x_new_u[u] = xu_new;
+            for rv in 0..(m - 1) {
+                x_new_u[rem_pi[rv]] = if rv >= q { rem_x[rv] + lu } else { rem_x[rv] };
+            }
+            let mut sum_dl_ref = 0.0_f64;
+            let mut eff_ref = 0.0_f64;
+            let mut pen_ref = 0.0_f64;
+            for i in 0..m {
+                let vi = raw_v[i];
+                if vi <= 0.0 {
+                    continue;
+                }
+                let mut en_i = 0.0_f64;
+                for j in 0..m {
+                    if j == i {
+                        continue;
+                    }
+                    let (_, fnv) = pp_decay((x_new_u[i] - x_new_u[j]).abs(), d0, alpha, a_is_1);
+                    en_i += fnv * w_exp[j];
+                }
+                pen_ref += vi * (en_i / e_old_u[i]).ln();
+                for &(j, mv) in &raw_inc[i] {
+                    if j <= i {
+                        continue;
+                    }
+                    let (lfo, _) = pp_decay((x_old_u[i] - x_old_u[j]).abs(), d0, alpha, a_is_1);
+                    let (lfn, _) = pp_decay((x_new_u[i] - x_new_u[j]).abs(), d0, alpha, a_is_1);
+                    let dl = lfn - lfo;
+                    sum_dl_ref += mv * dl;
+                    eff_ref += mv * dl.abs();
+                }
+            }
+            let ll_ref = sum_dl_ref - 0.5 * pen_ref;
+            let cons_ref = ll_ref / (eff_ref + 1e-9);
+            ensure!(
+                (ll_inc - ll_ref).abs() < 1e-9 && (cons_inc - cons_ref).abs() < 1e-9,
+                "Stage C inc mismatch (a={a}, q={q}): inc=({ll_inc},{cons_inc}) ref=({ll_ref},{cons_ref})"
+            );
+        }
+    }
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use super::pqs_fast::{ShardFooter, range_has_any};
 use anyhow::{Context, Result, bail};
 use flate2::read::MultiGzDecoder;
 use hashbrown::HashMap;
@@ -104,6 +105,8 @@ pub struct GlobalMatrixConfig {
     pub bipartite_b: Option<PathBuf>,
     pub same_group: Option<PathBuf>,
     pub counts_bin: Option<PathBuf>,
+    pub counts_bin_q1: Option<PathBuf>,
+    pub q1_min_mapq: u8,
     pub pairs_4end_bin: Option<PathBuf>,
     pub threads: usize,
 }
@@ -169,6 +172,10 @@ struct ContigTable {
     has_bipartite: bool,
     roles: Vec<u8>,
     groups: GroupIndex,
+    sorted_all_names: Vec<String>,
+    sorted_active_names: Vec<String>,
+    sorted_active_a: Vec<String>,
+    sorted_active_b: Vec<String>,
 }
 
 impl ContigTable {
@@ -186,6 +193,81 @@ impl ContigTable {
             GroupIndex::Bitmask(m) => (m[id1 as usize] & m[id2 as usize]) != 0,
             GroupIndex::Lists(ls) => sorted_slice_intersects(&ls[id1 as usize], &ls[id2 as usize]),
         }
+    }
+
+    #[inline]
+    fn rg_may_match_any(&self, b1: Option<(&[u8], &[u8])>, b2: Option<(&[u8], &[u8])>) -> bool {
+        if self.sorted_all_names.is_empty() {
+            return false;
+        }
+        if let Some((lo1, hi1)) = b1 {
+            if !range_has_any(&self.sorted_all_names, lo1, hi1) {
+                return false;
+            }
+        }
+        if let Some((lo2, hi2)) = b2 {
+            if !range_has_any(&self.sorted_all_names, lo2, hi2) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn rg_may_match_active(
+        &self,
+        b1: Option<(&[u8], &[u8])>,
+        b2: Option<(&[u8], &[u8])>,
+    ) -> bool {
+        if self.sorted_active_names.is_empty() {
+            return false;
+        }
+        if let (Some((lo1, hi1)), Some((lo2, hi2))) = (b1, b2) {
+            if lo1 == hi1 && lo2 == hi2 {
+                if lo1 == lo2 {
+                    return false;
+                }
+                if let (Ok(s1), Ok(s2)) = (std::str::from_utf8(lo1), std::str::from_utf8(lo2)) {
+                    let (Some(&id1), Some(&id2)) =
+                        (self.name_to_id.get(s1), self.name_to_id.get(s2))
+                    else {
+                        return false;
+                    };
+                    if id1 == id2
+                        || self.lens[id1 as usize] == 0
+                        || self.lens[id2 as usize] == 0
+                        || !self.pair_allowed(id1, id2)
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        }
+        if self.has_bipartite {
+            if self.sorted_active_a.is_empty() || self.sorted_active_b.is_empty() {
+                return false;
+            }
+            let a1 = b1.map_or(true, |(lo, hi)| range_has_any(&self.sorted_active_a, lo, hi));
+            let b1_ok = b1.map_or(true, |(lo, hi)| range_has_any(&self.sorted_active_b, lo, hi));
+            let a2 = b2.map_or(true, |(lo, hi)| range_has_any(&self.sorted_active_a, lo, hi));
+            let b2_ok = b2.map_or(true, |(lo, hi)| range_has_any(&self.sorted_active_b, lo, hi));
+            if !((a1 && b2_ok) || (b1_ok && a2)) {
+                return false;
+            }
+            return true;
+        }
+        if let Some((lo1, hi1)) = b1 {
+            if !range_has_any(&self.sorted_active_names, lo1, hi1) {
+                return false;
+            }
+        }
+        if let Some((lo2, hi2)) = b2 {
+            if !range_has_any(&self.sorted_active_names, lo2, hi2) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -361,6 +443,40 @@ fn load_contigs(
     } else {
         GroupIndex::None
     };
+    let mut sorted_all_names = names.clone();
+    sorted_all_names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut sorted_active_names: Vec<String> = Vec::new();
+    let mut sorted_active_a: Vec<String> = Vec::new();
+    let mut sorted_active_b: Vec<String> = Vec::new();
+    for (id, name) in names.iter().enumerate() {
+        if lens[id] == 0 {
+            continue;
+        }
+        let in_grp = match &groups {
+            GroupIndex::None => true,
+            GroupIndex::Bitmask(m) => m[id] != 0,
+            GroupIndex::Lists(ls) => !ls[id].is_empty(),
+        };
+        if !in_grp {
+            continue;
+        }
+        if has_bipartite {
+            let r = roles[id];
+            if r == 0 {
+                continue;
+            }
+            if (r & 1) != 0 {
+                sorted_active_a.push(name.clone());
+            }
+            if (r & 2) != 0 {
+                sorted_active_b.push(name.clone());
+            }
+        }
+        sorted_active_names.push(name.clone());
+    }
+    sorted_active_names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sorted_active_a.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sorted_active_b.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok(ContigTable {
         names,
         lens,
@@ -368,6 +484,10 @@ fn load_contigs(
         has_bipartite,
         roles,
         groups,
+        sorted_all_names,
+        sorted_active_names,
+        sorted_active_a,
+        sorted_active_b,
     })
 }
 
@@ -392,9 +512,20 @@ fn collect_pqs_shards(pqs_dir: &Path, min_mapq: u8) -> Result<Vec<PathBuf>> {
 }
 
 enum ChromLookup<'a> {
-    CatSlice { slice: &'a [u32], lut: Vec<u32> },
-    Cat { phys: &'a UInt32Chunked, lut: Vec<u32> },
-    Str { ca: &'a StringChunked, map: &'a HashMap<String, u32> },
+    CatSlice {
+        slice: &'a [u32],
+        lut: Vec<u32>,
+        active_ids: Vec<u32>,
+    },
+    Cat {
+        phys: &'a UInt32Chunked,
+        lut: Vec<u32>,
+        active_ids: Vec<u32>,
+    },
+    Str {
+        ca: &'a StringChunked,
+        map: &'a HashMap<String, u32>,
+    },
 }
 
 impl<'a> ChromLookup<'a> {
@@ -443,7 +574,7 @@ impl<'a> ChromLookup<'a> {
                 };
                 let max_code = entries.iter().map(|&(c, _)| c as usize).max().unwrap_or(0);
                 let mut lut = vec![u32::MAX; max_code + 1];
-                let mut any_match = false;
+                let mut active_ids: Vec<u32> = Vec::new();
                 for (code, s) in entries {
                     if let Some(&id) = map.get(s) {
                         if let Some(rl) = roles {
@@ -467,16 +598,33 @@ impl<'a> ChromLookup<'a> {
                             }
                         }
                         lut[code as usize] = id;
-                        any_match = true;
+                        active_ids.push(id);
                     }
                 }
+                active_ids.sort_unstable();
+                active_ids.dedup();
+                let any_match = !active_ids.is_empty();
                 let phys = ca.physical();
                 if phys.null_count() == 0 {
                     if let Ok(slice) = phys.cont_slice() {
-                        return Ok((Self::CatSlice { slice, lut }, any_match));
+                        return Ok((
+                            Self::CatSlice {
+                                slice,
+                                lut,
+                                active_ids,
+                            },
+                            any_match,
+                        ));
                     }
                 }
-                Ok((Self::Cat { phys, lut }, any_match))
+                Ok((
+                    Self::Cat {
+                        phys,
+                        lut,
+                        active_ids,
+                    },
+                    any_match,
+                ))
             }
             _ => Ok((
                 Self::Str {
@@ -489,10 +637,71 @@ impl<'a> ChromLookup<'a> {
     }
 
     #[inline]
+    fn active_ids(&self) -> Option<&[u32]> {
+        match self {
+            Self::CatSlice { active_ids, .. } | Self::Cat { active_ids, .. } => Some(active_ids),
+            Self::Str { .. } => None,
+        }
+    }
+
+    /// Stage-1 dictionary-level check: returns `false` only when it is guaranteed that NO pair
+    /// `(id1, id2)` drawn from the two columns' dictionaries satisfies `id1 != id2 && table.pair_allowed`.
+    fn may_pair_with(&self, other: &Self, table: &ContigTable) -> bool {
+        let (Some(a1), Some(a2)) = (self.active_ids(), other.active_ids()) else {
+            return true;
+        };
+        if a1.is_empty() || a2.is_empty() {
+            return false;
+        }
+        if a1.len() == 1 && a2.len() == 1 {
+            return a1[0] != a2[0] && table.pair_allowed(a1[0], a2[0]);
+        }
+        if table.has_bipartite {
+            let mut r1 = 0u8;
+            for &id in a1 {
+                r1 |= table.roles[id as usize];
+            }
+            let mut r2 = 0u8;
+            for &id in a2 {
+                r2 |= table.roles[id as usize];
+            }
+            if !(((r1 & 1) != 0 && (r2 & 2) != 0) || ((r2 & 1) != 0 && (r1 & 2) != 0)) {
+                return false;
+            }
+        }
+        if let GroupIndex::Bitmask(ref masks) = table.groups {
+            let mut m1 = 0u128;
+            for &id in a1 {
+                m1 |= masks[id as usize];
+            }
+            let mut m2 = 0u128;
+            for &id in a2 {
+                m2 |= masks[id as usize];
+            }
+            if (m1 & m2) == 0 {
+                return false;
+            }
+        }
+        if a1.len().saturating_mul(a2.len()) <= 65_536 {
+            for &id1 in a1 {
+                for &id2 in a2 {
+                    if id1 != id2 && table.pair_allowed(id1, id2) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    #[inline]
     fn get_id(&self, i: usize) -> u32 {
         match self {
-            Self::CatSlice { slice, lut } => lut.get(slice[i] as usize).copied().unwrap_or(u32::MAX),
-            Self::Cat { phys, lut } => phys
+            Self::CatSlice { slice, lut, .. } => {
+                lut.get(slice[i] as usize).copied().unwrap_or(u32::MAX)
+            }
+            Self::Cat { phys, lut, .. } => phys
                 .get(i)
                 .and_then(|c| lut.get(c as usize).copied())
                 .unwrap_or(u32::MAX),
@@ -634,155 +843,165 @@ fn process_pairs_shard(
     inv_decay: f64,
 ) -> Result<ShardAcc> {
     let mut acc = ShardAcc::new(table.names.len());
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    if !schema.contains("chrom1")
-        || !schema.contains("pos1")
-        || !schema.contains("chrom2")
-        || !schema.contains("pos2")
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1")
+        || !footer.schema.contains("pos1")
+        || !footer.schema.contains("chrom2")
+        || !footer.schema.contains("pos2")
     {
         return Ok(acc);
     }
-    let has_rid = schema.contains("read_idx");
-    let has_mq = schema.contains("mapq");
+    let has_rid = footer.schema.contains("read_idx");
+    let has_mq = min_mapq > 0 && footer.schema.contains("mapq");
+    let c1_col = footer.find_rg_col_idx("chrom1");
+    let c2_col = footer.find_rg_col_idx("chrom2");
 
-    let mut cols = vec![
-        "chrom1".to_string(),
-        "pos1".to_string(),
-        "chrom2".to_string(),
-        "pos2".to_string(),
-    ];
-    if has_rid {
-        cols.push("read_idx".to_string());
-    }
-    if has_mq {
-        cols.push("mapq".to_string());
-    }
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(acc);
-    }
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
+            continue;
+        }
+        let b1 = c1_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        let b2 = c2_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        if !table.rg_may_match_any(b1, b2) {
+            continue;
+        }
 
-    let (c1, any1) = ChromLookup::from_column(df.column("chrom1")?, &table.name_to_id)?;
-    let (c2, any2) = ChromLookup::from_column(df.column("chrom2")?, &table.name_to_id)?;
-    if !any1 && !any2 {
-        return Ok(acc);
-    }
+        let df_c = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df_c.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLookup::from_column(df_c.column("chrom1")?, &table.name_to_id)?;
+        let (c2, any2) = ChromLookup::from_column(df_c.column("chrom2")?, &table.name_to_id)?;
+        if !any1 || !any2 {
+            continue;
+        }
 
-    let p1_raw = df.column("pos1")?;
-    let p1_cast = if !matches!(p1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(p1_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let p2_raw = df.column("pos2")?;
-    let p2_cast = if !matches!(p2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(p2_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let p1 = PosSlice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
-    let p2 = PosSlice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
+        let mut cols2 = vec!["pos1".to_string(), "pos2".to_string()];
+        if has_rid {
+            cols2.push("read_idx".to_string());
+        }
+        if has_mq {
+            cols2.push("mapq".to_string());
+        }
+        let df = footer.read_single_rg(shard, rg_idx, cols2)?;
+        if df.height() != nrows {
+            continue;
+        }
 
-    let mq_cast = if has_mq && !matches!(df.column("mapq")?.dtype(), DataType::UInt8) {
-        Some(df.column("mapq")?.cast(&DataType::UInt8)?)
-    } else {
-        None
-    };
-    let mq = if has_mq {
-        Some(U8Slice::from_column(
-            mq_cast
-                .as_ref()
-                .unwrap_or_else(|| df.column("mapq").unwrap()),
-        )?)
-    } else {
-        None
-    };
-
-    let ridx_is_u64 = has_rid
-        && matches!(
-            df.column("read_idx")?.dtype(),
-            DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
-        );
-    let ridx_cast = if has_rid {
-        let rc = df.column("read_idx")?;
-        if ridx_is_u64 && !matches!(rc.dtype(), DataType::UInt64) {
-            Some(rc.cast(&DataType::UInt64)?)
-        } else if !ridx_is_u64 && !matches!(rc.dtype(), DataType::String) {
-            Some(rc.cast(&DataType::String)?)
+        let p1_raw = df.column("pos1")?;
+        let p1_cast = if !matches!(p1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(p1_raw.cast(&DataType::UInt64)?)
         } else {
             None
-        }
-    } else {
-        None
-    };
-    let ridx_u64 = if has_rid && ridx_is_u64 {
-        Some(
-            ridx_cast
-                .as_ref()
-                .unwrap_or_else(|| df.column("read_idx").unwrap())
-                .u64()?,
-        )
-    } else {
-        None
-    };
-    let ridx_u64_sl = ridx_u64.and_then(|ca| {
-        if ca.null_count() == 0 {
-            ca.cont_slice().ok()
+        };
+        let p2_raw = df.column("pos2")?;
+        let p2_cast = if !matches!(p2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(p2_raw.cast(&DataType::UInt64)?)
         } else {
             None
-        }
-    });
-    let ridx_str = if has_rid && !ridx_is_u64 {
-        Some(
-            ridx_cast
-                .as_ref()
-                .unwrap_or_else(|| df.column("read_idx").unwrap())
-                .str()?,
-        )
-    } else {
-        None
-    };
+        };
+        let p1 = PosSlice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
+        let p2 = PosSlice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
 
-    for i in 0..nrows {
-        if let Some(ref m) = mq {
-            if m.get(i) < min_mapq {
+        let mq_cast = if has_mq && !matches!(df.column("mapq")?.dtype(), DataType::UInt8) {
+            Some(df.column("mapq")?.cast(&DataType::UInt8)?)
+        } else {
+            None
+        };
+        let mq = if has_mq {
+            Some(U8Slice::from_column(
+                mq_cast
+                    .as_ref()
+                    .unwrap_or_else(|| df.column("mapq").unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        let ridx_is_u64 = has_rid
+            && matches!(
+                df.column("read_idx")?.dtype(),
+                DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
+            );
+        let ridx_cast = if has_rid {
+            let rc = df.column("read_idx")?;
+            if ridx_is_u64 && !matches!(rc.dtype(), DataType::UInt64) {
+                Some(rc.cast(&DataType::UInt64)?)
+            } else if !ridx_is_u64 && !matches!(rc.dtype(), DataType::String) {
+                Some(rc.cast(&DataType::String)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ridx_u64 = if has_rid && ridx_is_u64 {
+            Some(
+                ridx_cast
+                    .as_ref()
+                    .unwrap_or_else(|| df.column("read_idx").unwrap())
+                    .u64()?,
+            )
+        } else {
+            None
+        };
+        let ridx_u64_sl = ridx_u64.and_then(|ca| {
+            if ca.null_count() == 0 {
+                ca.cont_slice().ok()
+            } else {
+                None
+            }
+        });
+        let ridx_str = if has_rid && !ridx_is_u64 {
+            Some(
+                ridx_cast
+                    .as_ref()
+                    .unwrap_or_else(|| df.column("read_idx").unwrap())
+                    .str()?,
+            )
+        } else {
+            None
+        };
+
+        for i in 0..nrows {
+            if let Some(ref m) = mq {
+                if m.get(i) < min_mapq {
+                    continue;
+                }
+            }
+            let id1 = c1.get_id(i);
+            if id1 == u32::MAX {
                 continue;
             }
+            let id2 = c2.get_id(i);
+            if id2 == u32::MAX {
+                continue;
+            }
+            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                continue;
+            };
+            let is_held = if let Some(sl) = ridx_u64_sl {
+                hash_is_held_u64(sl[i])
+            } else if let Some(ca) = ridx_u64 {
+                ca.get(i)
+                    .map(hash_is_held_u64)
+                    .unwrap_or_else(|| ((pos1 ^ (pos2 << 1)) & 1) == 1)
+            } else if let Some(ca) = ridx_str {
+                ca.get(i)
+                    .map(hash_is_held_str)
+                    .unwrap_or_else(|| ((pos1 ^ (pos2 << 1)) & 1) == 1)
+            } else {
+                ((pos1 ^ (pos2 << 1)) & 1) == 1
+            };
+            record_global_pair(
+                &mut acc, table, id1, pos1, id2, pos2, is_held, end_window, inv_decay,
+            );
         }
-        let id1 = c1.get_id(i);
-        if id1 == u32::MAX {
-            continue;
-        }
-        let id2 = c2.get_id(i);
-        if id2 == u32::MAX {
-            continue;
-        }
-        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-            continue;
-        };
-        let is_held = if let Some(sl) = ridx_u64_sl {
-            hash_is_held_u64(sl[i])
-        } else if let Some(ca) = ridx_u64 {
-            ca.get(i)
-                .map(hash_is_held_u64)
-                .unwrap_or_else(|| ((pos1 ^ (pos2 << 1)) & 1) == 1)
-        } else if let Some(ca) = ridx_str {
-            ca.get(i)
-                .map(hash_is_held_str)
-                .unwrap_or_else(|| ((pos1 ^ (pos2 << 1)) & 1) == 1)
-        } else {
-            ((pos1 ^ (pos2 << 1)) & 1) == 1
-        };
-        record_global_pair(
-            &mut acc, table, id1, pos1, id2, pos2, is_held, end_window, inv_decay,
-        );
     }
     Ok(acc)
 }
@@ -1296,75 +1515,479 @@ fn merge_count_maps(mut a: HashMap<u64, u64>, b: HashMap<u64, u64>) -> HashMap<u
     }
 }
 
-fn process_pairs_shard_counts(
-    shard: &Path,
+fn scan_counts_rg_into(
+    c1: &ChromLookup<'_>,
+    c2: &ChromLookup<'_>,
+    mq: Option<&U8Slice<'_>>,
+    nrows: usize,
     table: &ContigTable,
     min_mapq: u8,
-) -> Result<HashMap<u64, u64>> {
-    let mut counts: HashMap<u64, u64> = HashMap::new();
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    if !schema.contains("chrom1") || !schema.contains("chrom2") {
-        return Ok(counts);
-    }
-    let need_mq = min_mapq > 0 && schema.contains("mapq");
-    let mut cols = vec!["chrom1".to_string(), "chrom2".to_string()];
-    if need_mq {
-        cols.push("mapq".to_string());
-    }
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(counts);
-    }
-    let (c1, any1) = ChromLookup::from_column_table(df.column("chrom1")?, table)?;
-    let (c2, any2) = ChromLookup::from_column_table(df.column("chrom2")?, table)?;
-    if !any1 || !any2 {
-        return Ok(counts);
-    }
-    let mq_cast = if need_mq && !matches!(df.column("mapq")?.dtype(), DataType::UInt8) {
-        Some(df.column("mapq")?.cast(&DataType::UInt8)?)
-    } else {
-        None
-    };
-    let mq = if need_mq {
-        Some(U8Slice::from_column(
-            mq_cast
-                .as_ref()
-                .unwrap_or_else(|| df.column("mapq").unwrap()),
-        )?)
-    } else {
-        None
-    };
-    for i in 0..nrows {
-        if let Some(ref m) = mq {
-            if m.get(i) < min_mapq {
+    q1_min_mapq: Option<u8>,
+    counts_q0: &mut HashMap<u64, u64>,
+    mut counts_q1: Option<&mut HashMap<u64, u64>>,
+    hist_q0: &mut Vec<u64>,
+    hist_q1: &mut Vec<u64>,
+    allowed_id2: &mut Vec<u32>,
+) {
+    if let (
+        ChromLookup::CatSlice {
+            slice: s1,
+            lut: lut1,
+            ..
+        },
+        ChromLookup::CatSlice {
+            slice: s2,
+            lut: lut2,
+            ..
+        },
+    ) = (c1, c2)
+    {
+        let mq_slice = match mq {
+            Some(U8Slice::Slice(sl)) => Some(*sl),
+            None => None,
+            Some(U8Slice::Ca(_)) => {
+                // Rare null-containing mapq column: fall back to scalar loop below.
+                for i in 0..nrows {
+                    let mv = mq.unwrap().get(i);
+                    let pass0 = mv >= min_mapq;
+                    let pass1 = q1_min_mapq.map_or(false, |qm| mv >= qm);
+                    if !pass0 && !pass1 {
+                        continue;
+                    }
+                    let id1 = lut1.get(s1[i] as usize).copied().unwrap_or(u32::MAX);
+                    if id1 == u32::MAX {
+                        continue;
+                    }
+                    let id2 = lut2.get(s2[i] as usize).copied().unwrap_or(u32::MAX);
+                    if id2 == u32::MAX || id1 == id2 || !table.pair_allowed(id1, id2) {
+                        continue;
+                    }
+                    let (u, v) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+                    let k = pack_pair(u, v);
+                    if pass0 {
+                        *counts_q0.entry(k).or_insert(0) += 1;
+                    }
+                    if pass1 {
+                        if let Some(ref mut c_q1) = counts_q1 {
+                            *c_q1.entry(k).or_insert(0) += 1;
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        let n_lut2 = lut2.len();
+        let can_hist = n_lut2 > 0 && n_lut2 <= 65_536;
+        let hist_thresh = n_lut2.max(32);
+        let q1_mq = q1_min_mapq.unwrap_or(0);
+        let want_q1 = q1_min_mapq.is_some();
+
+        let mut i = 0usize;
+        while i < nrows {
+            let code1 = s1[i];
+            let id1 = lut1.get(code1 as usize).copied().unwrap_or(u32::MAX);
+            let run_start = i;
+            i += 1;
+            while i < nrows && s1[i] == code1 {
+                i += 1;
+            }
+            if id1 == u32::MAX {
                 continue;
             }
+            let run_len = i - run_start;
+            if can_hist && run_len >= hist_thresh {
+                allowed_id2.clear();
+                allowed_id2.reserve(n_lut2);
+                let mut any_allowed = false;
+                for &id2 in lut2.iter() {
+                    if id2 != u32::MAX && id2 != id1 && table.pair_allowed(id1, id2) {
+                        allowed_id2.push(id2);
+                        any_allowed = true;
+                    } else {
+                        allowed_id2.push(u32::MAX);
+                    }
+                }
+                if !any_allowed {
+                    continue;
+                }
+                hist_q0.clear();
+                hist_q0.resize(n_lut2, 0);
+                if want_q1 && mq_slice.is_some() {
+                    hist_q1.clear();
+                    hist_q1.resize(n_lut2, 0);
+                }
+
+                let sub_s2 = &s2[run_start..i];
+                match mq_slice {
+                    None => {
+                        for &c2 in sub_s2 {
+                            let idx = c2 as usize;
+                            if idx < n_lut2 {
+                                hist_q0[idx] += 1;
+                            }
+                        }
+                    }
+                    Some(msl) => {
+                        let sub_mq = &msl[run_start..i];
+                        if want_q1 {
+                            if min_mapq == 0 {
+                                for (&c2, &mv) in sub_s2.iter().zip(sub_mq.iter()) {
+                                    let idx = c2 as usize;
+                                    if idx < n_lut2 {
+                                        hist_q0[idx] += 1;
+                                        hist_q1[idx] += u64::from(mv >= q1_mq);
+                                    }
+                                }
+                            } else {
+                                for (&c2, &mv) in sub_s2.iter().zip(sub_mq.iter()) {
+                                    let idx = c2 as usize;
+                                    if idx < n_lut2 {
+                                        hist_q0[idx] += u64::from(mv >= min_mapq);
+                                        hist_q1[idx] += u64::from(mv >= q1_mq);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (&c2, &mv) in sub_s2.iter().zip(sub_mq.iter()) {
+                                let idx = c2 as usize;
+                                if idx < n_lut2 {
+                                    hist_q0[idx] += u64::from(mv >= min_mapq);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for code2 in 0..n_lut2 {
+                    let id2 = allowed_id2[code2];
+                    if id2 == u32::MAX {
+                        continue;
+                    }
+                    let v0 = hist_q0[code2];
+                    let v1 = if want_q1 {
+                        if mq_slice.is_some() {
+                            hist_q1[code2]
+                        } else {
+                            v0
+                        }
+                    } else {
+                        0
+                    };
+                    if v0 == 0 && v1 == 0 {
+                        continue;
+                    }
+                    let (u, v) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+                    let k = pack_pair(u, v);
+                    if v0 > 0 {
+                        *counts_q0.entry(k).or_insert(0) += v0;
+                    }
+                    if v1 > 0 {
+                        if let Some(ref mut c_q1) = counts_q1 {
+                            *c_q1.entry(k).or_insert(0) += v1;
+                        }
+                    }
+                }
+            } else {
+                for j in run_start..i {
+                    let (pass0, pass1) = match mq_slice {
+                        None => (true, want_q1),
+                        Some(msl) => {
+                            let mv = msl[j];
+                            (mv >= min_mapq, want_q1 && mv >= q1_mq)
+                        }
+                    };
+                    if !pass0 && !pass1 {
+                        continue;
+                    }
+                    let id2 = lut2.get(s2[j] as usize).copied().unwrap_or(u32::MAX);
+                    if id2 == u32::MAX || id1 == id2 || !table.pair_allowed(id1, id2) {
+                        continue;
+                    }
+                    let (u, v) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+                    let k = pack_pair(u, v);
+                    if pass0 {
+                        *counts_q0.entry(k).or_insert(0) += 1;
+                    }
+                    if pass1 {
+                        if let Some(ref mut c_q1) = counts_q1 {
+                            *c_q1.entry(k).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let q1_mq = q1_min_mapq.unwrap_or(0);
+    let want_q1 = q1_min_mapq.is_some();
+    for i in 0..nrows {
+        let (pass0, pass1) = match mq {
+            None => (true, want_q1),
+            Some(m) => {
+                let mv = m.get(i);
+                (mv >= min_mapq, want_q1 && mv >= q1_mq)
+            }
+        };
+        if !pass0 && !pass1 {
+            continue;
         }
         let id1 = c1.get_id(i);
         if id1 == u32::MAX {
             continue;
         }
         let id2 = c2.get_id(i);
-        if id2 == u32::MAX || id1 == id2 {
-            continue;
-        }
-        if !table.pair_allowed(id1, id2) {
+        if id2 == u32::MAX || id1 == id2 || !table.pair_allowed(id1, id2) {
             continue;
         }
         if table.lens[id1 as usize] == 0 || table.lens[id2 as usize] == 0 {
             continue;
         }
         let (u, v) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
-        *counts.entry(pack_pair(u, v)).or_insert(0) += 1;
+        let k = pack_pair(u, v);
+        if pass0 {
+            *counts_q0.entry(k).or_insert(0) += 1;
+        }
+        if pass1 {
+            if let Some(ref mut c_q1) = counts_q1 {
+                *c_q1.entry(k).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
+fn process_pairs_shard_counts(
+    shard: &Path,
+    table: &ContigTable,
+    min_mapq: u8,
+) -> Result<HashMap<u64, u64>> {
+    let mut counts: HashMap<u64, u64> = HashMap::new();
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1") || !footer.schema.contains("chrom2") {
+        return Ok(counts);
+    }
+    let need_mq = min_mapq > 0 && footer.schema.contains("mapq");
+    let c1_col = footer.find_rg_col_idx("chrom1");
+    let c2_col = footer.find_rg_col_idx("chrom2");
+    let mut hist_q0: Vec<u64> = Vec::new();
+    let mut hist_q1: Vec<u64> = Vec::new();
+    let mut allowed_id2: Vec<u32> = Vec::new();
+
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
+            continue;
+        }
+        let b1 = c1_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        let b2 = c2_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        if !table.rg_may_match_active(b1, b2) {
+            continue;
+        }
+
+        let df_c = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df_c.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLookup::from_column_table(df_c.column("chrom1")?, table)?;
+        let (c2, any2) = ChromLookup::from_column_table(df_c.column("chrom2")?, table)?;
+        if !any1 || !any2 || !c1.may_pair_with(&c2, table) {
+            continue;
+        }
+
+        let df_mq = if need_mq {
+            let d = footer.read_single_rg(shard, rg_idx, vec!["mapq".to_string()])?;
+            if d.height() != nrows {
+                continue;
+            }
+            Some(d)
+        } else {
+            None
+        };
+        let mq_cast = if let Some(ref d) = df_mq {
+            if !matches!(d.column("mapq")?.dtype(), DataType::UInt8) {
+                Some(d.column("mapq")?.cast(&DataType::UInt8)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mq = if let Some(ref d) = df_mq {
+            Some(U8Slice::from_column(
+                mq_cast.as_ref().unwrap_or_else(|| d.column("mapq").unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        scan_counts_rg_into(
+            &c1,
+            &c2,
+            mq.as_ref(),
+            nrows,
+            table,
+            min_mapq,
+            None,
+            &mut counts,
+            None,
+            &mut hist_q0,
+            &mut hist_q1,
+            &mut allowed_id2,
+        );
     }
     Ok(counts)
+}
+
+fn process_pairs_shard_counts_dual(
+    shard: &Path,
+    table: &ContigTable,
+    min_mapq: u8,
+    q1_min_mapq: u8,
+) -> Result<(HashMap<u64, u64>, HashMap<u64, u64>, bool)> {
+    let mut counts_q0: HashMap<u64, u64> = HashMap::new();
+    let mut counts_q1: HashMap<u64, u64> = HashMap::new();
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1") || !footer.schema.contains("chrom2") {
+        return Ok((counts_q0, counts_q1, true));
+    }
+    let has_mq = footer.schema.contains("mapq");
+    let need_mq = (min_mapq > 0 || q1_min_mapq > 0) && has_mq;
+    let c1_col = footer.find_rg_col_idx("chrom1");
+    let c2_col = footer.find_rg_col_idx("chrom2");
+    let mut hist_q0: Vec<u64> = Vec::new();
+    let mut hist_q1: Vec<u64> = Vec::new();
+    let mut allowed_id2: Vec<u32> = Vec::new();
+
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
+            continue;
+        }
+        let b1 = c1_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        let b2 = c2_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        if !table.rg_may_match_active(b1, b2) {
+            continue;
+        }
+
+        let df_c = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df_c.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLookup::from_column_table(df_c.column("chrom1")?, table)?;
+        let (c2, any2) = ChromLookup::from_column_table(df_c.column("chrom2")?, table)?;
+        if !any1 || !any2 || !c1.may_pair_with(&c2, table) {
+            continue;
+        }
+
+        let df_mq = if need_mq {
+            let d = footer.read_single_rg(shard, rg_idx, vec!["mapq".to_string()])?;
+            if d.height() != nrows {
+                continue;
+            }
+            Some(d)
+        } else {
+            None
+        };
+        let mq_cast = if let Some(ref d) = df_mq {
+            if !matches!(d.column("mapq")?.dtype(), DataType::UInt8) {
+                Some(d.column("mapq")?.cast(&DataType::UInt8)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mq = if let Some(ref d) = df_mq {
+            Some(U8Slice::from_column(
+                mq_cast.as_ref().unwrap_or_else(|| d.column("mapq").unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        scan_counts_rg_into(
+            &c1,
+            &c2,
+            mq.as_ref(),
+            nrows,
+            table,
+            min_mapq,
+            Some(q1_min_mapq),
+            &mut counts_q0,
+            Some(&mut counts_q1),
+            &mut hist_q0,
+            &mut hist_q1,
+            &mut allowed_id2,
+        );
+    }
+    Ok((counts_q0, counts_q1, has_mq))
+}
+
+fn process_pairs_file_counts_dual(
+    path: &Path,
+    table: &ContigTable,
+    min_mapq: u8,
+    q1_min_mapq: u8,
+) -> Result<(HashMap<u64, u64>, HashMap<u64, u64>)> {
+    let mut counts_q0: HashMap<u64, u64> = HashMap::new();
+    let mut counts_q1: HashMap<u64, u64> = HashMap::new();
+    let reader = open_text_reader(path)?;
+    for line in reader.lines() {
+        let line = line?;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split('\t');
+        let (Some(_rid), Some(c1), Some(_p1), Some(c2), Some(_p2)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let (Some(&id1), Some(&id2)) = (table.name_to_id.get(c1), table.name_to_id.get(c2)) else {
+            continue;
+        };
+        if id1 == id2 || !table.pair_allowed(id1, id2) {
+            continue;
+        }
+        if table.lens[id1 as usize] == 0 || table.lens[id2 as usize] == 0 {
+            continue;
+        }
+        let _s1 = it.next();
+        let _s2 = it.next();
+        let mq_opt = if min_mapq > 0 || q1_min_mapq > 0 {
+            match (it.next(), it.next()) {
+                (Some(mq1s), Some(mq2s)) => match (mq1s.parse::<u8>(), mq2s.parse::<u8>()) {
+                    (Ok(mq1), Ok(mq2)) => Some(mq1.min(mq2)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let pass0 = min_mapq == 0 || mq_opt.map_or(true, |m| m >= min_mapq);
+        let pass1 = q1_min_mapq == 0 || mq_opt.map_or(true, |m| m >= q1_min_mapq);
+        if !pass0 && !pass1 {
+            continue;
+        }
+        let (u, v) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+        let k = pack_pair(u, v);
+        if pass0 {
+            *counts_q0.entry(k).or_insert(0) += 1;
+        }
+        if pass1 {
+            *counts_q1.entry(k).or_insert(0) += 1;
+        }
+    }
+    Ok((counts_q0, counts_q1))
 }
 
 fn process_pairs_file_counts(
@@ -1724,88 +2347,247 @@ fn process_pairs_shard_4end(
     inv_decay: f64,
 ) -> Result<HashMap<u64, Pair4End>> {
     let mut map: HashMap<u64, Pair4End> = HashMap::new();
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    if !schema.contains("chrom1")
-        || !schema.contains("pos1")
-        || !schema.contains("chrom2")
-        || !schema.contains("pos2")
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1")
+        || !footer.schema.contains("pos1")
+        || !footer.schema.contains("chrom2")
+        || !footer.schema.contains("pos2")
     {
         return Ok(map);
     }
-    let need_mq = min_mapq > 0 && schema.contains("mapq");
-    let mut cols = vec![
-        "chrom1".to_string(),
-        "pos1".to_string(),
-        "chrom2".to_string(),
-        "pos2".to_string(),
-    ];
-    if need_mq {
-        cols.push("mapq".to_string());
-    }
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(map);
-    }
-    let (c1, any1) = ChromLookup::from_column_table(df.column("chrom1")?, table)?;
-    let (c2, any2) = ChromLookup::from_column_table(df.column("chrom2")?, table)?;
-    if !any1 || !any2 {
-        return Ok(map);
-    }
-    let p1_raw = df.column("pos1")?;
-    let p1_cast = if !matches!(p1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(p1_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let p2_raw = df.column("pos2")?;
-    let p2_cast = if !matches!(p2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(p2_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let p1 = PosSlice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
-    let p2 = PosSlice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
+    let need_mq = min_mapq > 0 && footer.schema.contains("mapq");
+    let c1_col = footer.find_rg_col_idx("chrom1");
+    let c2_col = footer.find_rg_col_idx("chrom2");
+    let mut allowed_id2: Vec<u32> = Vec::new();
+    let mut local_4e: Vec<Pair4End> = Vec::new();
 
-    let mq_cast = if need_mq && !matches!(df.column("mapq")?.dtype(), DataType::UInt8) {
-        Some(df.column("mapq")?.cast(&DataType::UInt8)?)
-    } else {
-        None
-    };
-    let mq = if need_mq {
-        Some(U8Slice::from_column(
-            mq_cast
-                .as_ref()
-                .unwrap_or_else(|| df.column("mapq").unwrap()),
-        )?)
-    } else {
-        None
-    };
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
+            continue;
+        }
+        let b1 = c1_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        let b2 = c2_col.and_then(|c| footer.rg_str_bounds(rg_idx, c));
+        if !table.rg_may_match_active(b1, b2) {
+            continue;
+        }
 
-    for i in 0..nrows {
-        if let Some(ref m) = mq {
-            if m.get(i) < min_mapq {
+        let df_c = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df_c.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLookup::from_column_table(df_c.column("chrom1")?, table)?;
+        let (c2, any2) = ChromLookup::from_column_table(df_c.column("chrom2")?, table)?;
+        if !any1 || !any2 || !c1.may_pair_with(&c2, table) {
+            continue;
+        }
+
+        let mut cols2 = vec!["pos1".to_string(), "pos2".to_string()];
+        if need_mq {
+            cols2.push("mapq".to_string());
+        }
+        let df_p = footer.read_single_rg(shard, rg_idx, cols2)?;
+        if df_p.height() != nrows {
+            continue;
+        }
+
+        let p1_raw = df_p.column("pos1")?;
+        let p1_cast = if !matches!(p1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(p1_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let p2_raw = df_p.column("pos2")?;
+        let p2_cast = if !matches!(p2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(p2_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let p1 = PosSlice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
+        let p2 = PosSlice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
+
+        let mq_cast = if need_mq && !matches!(df_p.column("mapq")?.dtype(), DataType::UInt8) {
+            Some(df_p.column("mapq")?.cast(&DataType::UInt8)?)
+        } else {
+            None
+        };
+        let mq = if need_mq {
+            Some(U8Slice::from_column(
+                mq_cast
+                    .as_ref()
+                    .unwrap_or_else(|| df_p.column("mapq").unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        if let (
+            ChromLookup::CatSlice {
+                slice: s1,
+                lut: lut1,
+                ..
+            },
+            ChromLookup::CatSlice {
+                slice: s2,
+                lut: lut2,
+                ..
+            },
+        ) = (&c1, &c2)
+        {
+            let n_lut2 = lut2.len();
+            let can_local = n_lut2 > 0 && n_lut2 <= 32_768;
+            let run_thresh = n_lut2.max(32);
+            let mut i = 0usize;
+            while i < nrows {
+                let code1 = s1[i];
+                let id1 = lut1.get(code1 as usize).copied().unwrap_or(u32::MAX);
+                let run_start = i;
+                i += 1;
+                while i < nrows && s1[i] == code1 {
+                    i += 1;
+                }
+                if id1 == u32::MAX {
+                    continue;
+                }
+                let l1 = table.lens[id1 as usize];
+                if l1 == 0 {
+                    continue;
+                }
+                let run_len = i - run_start;
+                if can_local && run_len >= run_thresh {
+                    allowed_id2.clear();
+                    allowed_id2.reserve(n_lut2);
+                    let mut any_allowed = false;
+                    for &id2 in lut2.iter() {
+                        if id2 != u32::MAX
+                            && id2 != id1
+                            && table.lens[id2 as usize] > 0
+                            && table.pair_allowed(id1, id2)
+                        {
+                            allowed_id2.push(id2);
+                            any_allowed = true;
+                        } else {
+                            allowed_id2.push(u32::MAX);
+                        }
+                    }
+                    if !any_allowed {
+                        continue;
+                    }
+                    local_4e.clear();
+                    local_4e.resize(n_lut2, Pair4End::default());
+                    let half_l1 = l1 / 2;
+
+                    for j in run_start..i {
+                        if let Some(ref m) = mq {
+                            if m.get(j) < min_mapq {
+                                continue;
+                            }
+                        }
+                        let c2_idx = s2[j] as usize;
+                        if c2_idx >= n_lut2 {
+                            continue;
+                        }
+                        let id2 = allowed_id2[c2_idx];
+                        if id2 == u32::MAX {
+                            continue;
+                        }
+                        let (Some(pos1), Some(pos2)) = (p1.get(j), p2.get(j)) else {
+                            continue;
+                        };
+                        let l2 = table.lens[id2 as usize];
+                        let s_1 = if pos1 <= half_l1 { 0usize } else { 1usize };
+                        let s_2 = if pos2 <= l2 / 2 { 0usize } else { 1usize };
+                        let d1 = if s_1 == 0 {
+                            pos1
+                        } else {
+                            l1.saturating_sub(pos1)
+                        };
+                        let d2 = if s_2 == 0 {
+                            pos2
+                        } else {
+                            l2.saturating_sub(pos2)
+                        };
+                        let flank = if d1 <= end_window && d2 <= end_window {
+                            1.5
+                        } else {
+                            1.0
+                        };
+                        let gw = (1.0 / (1.0 + 0.25 * (d1 + d2) as f64 * inv_decay)) * flank;
+                        let slot = &mut local_4e[c2_idx];
+                        slot.raw_cnt += 1;
+                        slot.end_w[s_1 * 2 + s_2] += gw;
+                    }
+
+                    for code2 in 0..n_lut2 {
+                        let id2 = allowed_id2[code2];
+                        if id2 == u32::MAX {
+                            continue;
+                        }
+                        let p = local_4e[code2];
+                        if p.raw_cnt == 0 {
+                            continue;
+                        }
+                        if id1 < id2 {
+                            let slot = map.entry(pack_pair(id1, id2)).or_default();
+                            slot.raw_cnt += p.raw_cnt;
+                            for k in 0..4 {
+                                slot.end_w[k] += p.end_w[k];
+                            }
+                        } else {
+                            let slot = map.entry(pack_pair(id2, id1)).or_default();
+                            slot.raw_cnt += p.raw_cnt;
+                            slot.end_w[0] += p.end_w[0];
+                            slot.end_w[1] += p.end_w[2];
+                            slot.end_w[2] += p.end_w[1];
+                            slot.end_w[3] += p.end_w[3];
+                        }
+                    }
+                } else {
+                    for j in run_start..i {
+                        if let Some(ref m) = mq {
+                            if m.get(j) < min_mapq {
+                                continue;
+                            }
+                        }
+                        let id2 = lut2.get(s2[j] as usize).copied().unwrap_or(u32::MAX);
+                        if id2 == u32::MAX || id1 == id2 || !table.pair_allowed(id1, id2) {
+                            continue;
+                        }
+                        let (Some(pos1), Some(pos2)) = (p1.get(j), p2.get(j)) else {
+                            continue;
+                        };
+                        record_pair_4end(
+                            &mut map, table, id1, pos1, id2, pos2, end_window, inv_decay,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        for i in 0..nrows {
+            if let Some(ref m) = mq {
+                if m.get(i) < min_mapq {
+                    continue;
+                }
+            }
+            let id1 = c1.get_id(i);
+            if id1 == u32::MAX {
                 continue;
             }
+            let id2 = c2.get_id(i);
+            if id2 == u32::MAX || id1 == id2 || !table.pair_allowed(id1, id2) {
+                continue;
+            }
+            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                continue;
+            };
+            record_pair_4end(&mut map, table, id1, pos1, id2, pos2, end_window, inv_decay);
         }
-        let id1 = c1.get_id(i);
-        if id1 == u32::MAX {
-            continue;
-        }
-        let id2 = c2.get_id(i);
-        if id2 == u32::MAX || id1 == id2 || !table.pair_allowed(id1, id2) {
-            continue;
-        }
-        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-            continue;
-        };
-        record_pair_4end(&mut map, table, id1, pos1, id2, pos2, end_window, inv_decay);
     }
     Ok(map)
 }
@@ -1945,44 +2727,10 @@ fn run_global_matrix_pairs_4end_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) ->
     Ok(())
 }
 
-fn run_global_matrix_counts_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) -> Result<()> {
-    let table = load_contigs(
-        &cfg.contigs_path,
-        cfg.bipartite_a.as_deref(),
-        cfg.bipartite_b.as_deref(),
-        cfg.same_group.as_deref(),
-    )?;
-    let mut total: HashMap<u64, u64> = HashMap::new();
-    if let Some(ref pqs) = cfg.pairs_pqs {
-        let shards = collect_pqs_shards(pqs, cfg.min_mapq)?;
-        let merged = run_shards_scoped(
-            &shards,
-            cfg.threads,
-            HashMap::new,
-            |sh| process_pairs_shard_counts(sh, &table, cfg.min_mapq),
-            merge_count_maps,
-        )?;
-        total = merge_count_maps(total, merged);
-    } else if let Some(ref pf) = cfg.pairs_file {
-        let merged = process_pairs_file_counts(pf, &table, cfg.min_mapq)?;
-        total = merge_count_maps(total, merged);
-    } else if let Some(ref cpqs) = cfg.concat_pqs {
-        if cpqs.is_dir() {
-            let shards = collect_pqs_shards(cpqs, cfg.min_mapq)?;
-            let merged = run_shards_scoped(
-                &shards,
-                cfg.threads,
-                HashMap::new,
-                |sh| process_concat_shard_counts(sh, &table, cfg.min_mapq, cfg.max_order),
-                merge_count_maps,
-            )?;
-            total = merge_count_maps(total, merged);
-        }
-    }
-
+fn write_counts_bin(out_bin: &Path, total: HashMap<u64, u64>, min_count: u64) -> Result<()> {
     let mut items: Vec<(u64, u64)> = total
         .into_iter()
-        .filter(|&(_, cnt)| cnt >= cfg.min_count)
+        .filter(|&(_, cnt)| cnt >= min_count)
         .collect();
     items.sort_unstable_by_key(|&(k, _)| k);
 
@@ -2005,9 +2753,123 @@ fn run_global_matrix_counts_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) -> Res
     Ok(())
 }
 
+fn run_global_matrix_counts_bin(cfg: &GlobalMatrixConfig, out_bin: &Path) -> Result<()> {
+    let table = load_contigs(
+        &cfg.contigs_path,
+        cfg.bipartite_a.as_deref(),
+        cfg.bipartite_b.as_deref(),
+        cfg.same_group.as_deref(),
+    )?;
+    let want_q1 = cfg.counts_bin_q1.is_some();
+    let q1_mq = cfg.q1_min_mapq;
+    let mut total: HashMap<u64, u64> = HashMap::new();
+    let mut total_q1: HashMap<u64, u64> = HashMap::new();
+    if let Some(ref pqs) = cfg.pairs_pqs {
+        if want_q1 {
+            let scan_mq = cfg.min_mapq.min(q1_mq);
+            let shards = collect_pqs_shards(pqs, scan_mq)?;
+            let (m0, m1, all_have_mq) = run_shards_scoped(
+                &shards,
+                cfg.threads,
+                || (HashMap::new(), HashMap::new(), true),
+                |sh| process_pairs_shard_counts_dual(sh, &table, cfg.min_mapq, q1_mq),
+                |(a0, a1, ok1), (b0, b1, ok2)| {
+                    (
+                        merge_count_maps(a0, b0),
+                        merge_count_maps(a1, b1),
+                        ok1 && ok2,
+                    )
+                },
+            )?;
+            if scan_mq == 0 && !all_have_mq && pqs.join("q1").is_dir() {
+                if cfg.min_mapq >= 1 {
+                    let q1_shards = collect_pqs_shards(pqs, cfg.min_mapq)?;
+                    let m0_fb = run_shards_scoped(
+                        &q1_shards,
+                        cfg.threads,
+                        HashMap::new,
+                        |sh| process_pairs_shard_counts(sh, &table, cfg.min_mapq),
+                        merge_count_maps,
+                    )?;
+                    total = merge_count_maps(total, m0_fb);
+                } else {
+                    total = merge_count_maps(total, m0);
+                }
+                if q1_mq >= 1 {
+                    let q1_shards = collect_pqs_shards(pqs, q1_mq)?;
+                    let m1_fb = run_shards_scoped(
+                        &q1_shards,
+                        cfg.threads,
+                        HashMap::new,
+                        |sh| process_pairs_shard_counts(sh, &table, q1_mq),
+                        merge_count_maps,
+                    )?;
+                    total_q1 = merge_count_maps(total_q1, m1_fb);
+                } else {
+                    total_q1 = merge_count_maps(total_q1, m1);
+                }
+            } else {
+                total = merge_count_maps(total, m0);
+                total_q1 = merge_count_maps(total_q1, m1);
+            }
+        } else {
+            let shards = collect_pqs_shards(pqs, cfg.min_mapq)?;
+            let merged = run_shards_scoped(
+                &shards,
+                cfg.threads,
+                HashMap::new,
+                |sh| process_pairs_shard_counts(sh, &table, cfg.min_mapq),
+                merge_count_maps,
+            )?;
+            total = merge_count_maps(total, merged);
+        }
+    } else if let Some(ref pf) = cfg.pairs_file {
+        if want_q1 {
+            let (m0, m1) = process_pairs_file_counts_dual(pf, &table, cfg.min_mapq, q1_mq)?;
+            total = merge_count_maps(total, m0);
+            total_q1 = merge_count_maps(total_q1, m1);
+        } else {
+            let merged = process_pairs_file_counts(pf, &table, cfg.min_mapq)?;
+            total = merge_count_maps(total, merged);
+        }
+    } else if let Some(ref cpqs) = cfg.concat_pqs {
+        if cpqs.is_dir() {
+            let shards = collect_pqs_shards(cpqs, cfg.min_mapq)?;
+            let merged = run_shards_scoped(
+                &shards,
+                cfg.threads,
+                HashMap::new,
+                |sh| process_concat_shard_counts(sh, &table, cfg.min_mapq, cfg.max_order),
+                merge_count_maps,
+            )?;
+            total = merge_count_maps(total, merged);
+            if want_q1 {
+                let q1_shards = collect_pqs_shards(cpqs, q1_mq)?;
+                let merged_q1 = run_shards_scoped(
+                    &q1_shards,
+                    cfg.threads,
+                    HashMap::new,
+                    |sh| process_concat_shard_counts(sh, &table, q1_mq, cfg.max_order),
+                    merge_count_maps,
+                )?;
+                total_q1 = merge_count_maps(total_q1, merged_q1);
+            }
+        }
+    }
+
+    write_counts_bin(out_bin, total, cfg.min_count)?;
+    if let Some(ref out_bin_q1) = cfg.counts_bin_q1 {
+        write_counts_bin(out_bin_q1, total_q1, cfg.min_count)?;
+    }
+    Ok(())
+}
+
 pub fn run_global_matrix(cfg: GlobalMatrixConfig) -> Result<()> {
     if cfg.counts_bin.is_some() && cfg.pairs_4end_bin.is_some() {
         bail!("--counts-bin and --pairs-4end-bin are mutually exclusive");
+    }
+    if cfg.counts_bin_q1.is_some() && cfg.counts_bin.is_none() {
+        bail!("--counts-bin-q1 requires --counts-bin");
     }
     if let Some(ref out_bin) = cfg.counts_bin {
         return run_global_matrix_counts_bin(&cfg, out_bin);
@@ -2219,6 +3081,8 @@ mod tests {
             bipartite_b: None,
             same_group: Some(grp.clone()),
             counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
             pairs_4end_bin: None,
             threads: 2,
         })
@@ -2240,6 +3104,8 @@ mod tests {
             bipartite_b: None,
             same_group: Some(grp.clone()),
             counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
             pairs_4end_bin: Some(out_bin.clone()),
             threads: 2,
         })
@@ -2367,6 +3233,8 @@ mod tests {
             bipartite_b: None,
             same_group: Some(grp.clone()),
             counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
             pairs_4end_bin: Some(out_bin.clone()),
             threads: 2,
         })
@@ -2395,6 +3263,8 @@ mod tests {
             bipartite_b: None,
             same_group: Some(empty_grp),
             counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
             pairs_4end_bin: Some(out_empty.clone()),
             threads: 2,
         })
@@ -2418,10 +3288,263 @@ mod tests {
             bipartite_b: None,
             same_group: Some(grp),
             counts_bin: Some(dir.join("c.bin")),
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
             pairs_4end_bin: Some(dir.join("p.bin")),
             threads: 2,
         });
         assert!(err.is_err());
+
+        // --counts-bin-q1 without --counts-bin must error
+        let err2 = run_global_matrix(GlobalMatrixConfig {
+            contigs_path: dir.join("c.contigsizes"),
+            pairs_pqs: Some(dir.join("p.pairs.pqs")),
+            pairs_file: None,
+            concat_pqs: None,
+            min_mapq: 0,
+            end_window: 500_000,
+            decay_scale: 250_000.0,
+            max_order: 16,
+            min_count: 1,
+            out_pairs: dir.join("pqs.tsv"),
+            out_nodes: dir.join("pqs.nodes.tsv"),
+            bipartite_a: None,
+            bipartite_b: None,
+            same_group: None,
+            counts_bin: None,
+            counts_bin_q1: Some(dir.join("q1.bin")),
+            q1_min_mapq: 1,
+            pairs_4end_bin: None,
+            threads: 2,
+        });
+        assert!(err2.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn read_tcgm(path: &Path) -> Vec<(u32, u32, u64)> {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[0..8], b"TCGM0001");
+        let n = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 16 + n * 16);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = 16 + i * 16;
+            let u = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            let v = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+            let cnt = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            out.push((u, v, cnt));
+        }
+        out
+    }
+
+    #[test]
+    fn multi_rg_categorical_pqs_pruning_dual_counts_and_4end_match_tsv_exact() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "gm_multirg_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let q0_dir = dir.join("p.pairs.pqs").join("q0");
+        std::fs::create_dir_all(&q0_dir).unwrap();
+        let cs = dir.join("c.contigsizes");
+        let set_a = dir.join("a.txt");
+        let set_b = dir.join("b.txt");
+        let pf = dir.join("all.pairs");
+        std::fs::write(
+            &cs,
+            "u0\t100000\nu1\t100000\nu2\t100000\nu3\t100000\nu4\t100000\n",
+        )
+        .unwrap();
+        std::fs::write(&set_a, "u0\nu3\n").unwrap();
+        std::fs::write(&set_b, "u1\nu2\n").unwrap();
+
+        // Build 3-RG Parquet file (row_group_size=40) with sorted chrom1 runs & mixed mapq:
+        // RG0: pure self u0-u0 (40 rows, footer-pruned for inter-contig)
+        // RG1: u0 -> u1 (25 rows: 15 q0 + 10 q1), u0 -> u2 (15 rows: 5 q0 + 10 q1)
+        // RG2: u2 -> u0 (20 rows: 8 q0 + 12 q1, reversed order id1 > id2),
+        //      u3 -> u1 (10 rows: all q0), u4 -> u4 (10 rows: inactive)
+        let mut c1s: Vec<&str> = Vec::new();
+        let mut p1s: Vec<u32> = Vec::new();
+        let mut c2s: Vec<&str> = Vec::new();
+        let mut p2s: Vec<u32> = Vec::new();
+        let mut mqs: Vec<u8> = Vec::new();
+        let mut tsv_lines = String::new();
+        let mut rid = 0usize;
+        let mut push = |a: &'static str, pa: u32, b: &'static str, pb: u32, mq: u8| {
+            c1s.push(a);
+            p1s.push(pa);
+            c2s.push(b);
+            p2s.push(pb);
+            mqs.push(mq);
+            tsv_lines.push_str(&format!("r{rid}\t{a}\t{pa}\t{b}\t{pb}\t+\t-\t{mq}\t{mq}\n"));
+            rid += 1;
+        };
+        for k in 0..40u32 {
+            push("u0", 1000 + k * 10, "u0", 5000 + k * 10, 60);
+        }
+        for k in 0..25u32 {
+            push("u0", 2000 + k * 10, "u1", 92000 - k * 10, if k < 15 { 0 } else { 30 });
+        }
+        for k in 0..15u32 {
+            push("u0", 91000 + k * 10, "u2", 3000 + k * 10, if k < 5 { 0 } else { 40 });
+        }
+        for k in 0..20u32 {
+            push("u2", 4000 + k * 10, "u0", 88000 + k * 10, if k < 8 { 0 } else { 50 });
+        }
+        for k in 0..10u32 {
+            push("u3", 1000 + k * 10, "u1", 2000 + k * 10, 0);
+        }
+        for k in 0..10u32 {
+            push("u4", 1000 + k * 10, "u4", 2000 + k * 10, 60);
+        }
+        std::fs::write(&pf, &tsv_lines).unwrap();
+
+        let mut df = df!(
+            "chrom1" => Series::new("chrom1".into(), &c1s)
+                .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+                .unwrap(),
+            "pos1" => &p1s,
+            "chrom2" => Series::new("chrom2".into(), &c2s)
+                .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+                .unwrap(),
+            "pos2" => &p2s,
+            "mapq" => &mqs,
+        )
+        .unwrap();
+        ParquetWriter::new(File::create(q0_dir.join("0.parquet")).unwrap())
+            .with_row_group_size(Some(40))
+            .with_statistics(StatisticsOptions::full())
+            .finish(&mut df)
+            .unwrap();
+
+        // Verify shard actually has 3 row groups
+        let footer = ShardFooter::open(&q0_dir.join("0.parquet")).unwrap();
+        assert_eq!(footer.num_row_groups(), 3);
+
+        // 1. Dual counts-bin from PQS vs TSV reference
+        let pqs_q0 = dir.join("pqs_q0.bin");
+        let pqs_q1 = dir.join("pqs_q1.bin");
+        let tsv_q0 = dir.join("tsv_q0.bin");
+        let tsv_q1 = dir.join("tsv_q1.bin");
+        run_global_matrix(GlobalMatrixConfig {
+            contigs_path: cs.clone(),
+            pairs_pqs: Some(dir.join("p.pairs.pqs")),
+            pairs_file: None,
+            concat_pqs: None,
+            min_mapq: 0,
+            end_window: 500_000,
+            decay_scale: 250_000.0,
+            max_order: 16,
+            min_count: 1,
+            out_pairs: dir.join("unused.tsv"),
+            out_nodes: dir.join("unused.nodes"),
+            bipartite_a: Some(set_a.clone()),
+            bipartite_b: Some(set_b.clone()),
+            same_group: None,
+            counts_bin: Some(pqs_q0.clone()),
+            counts_bin_q1: Some(pqs_q1.clone()),
+            q1_min_mapq: 1,
+            pairs_4end_bin: None,
+            threads: 2,
+        })
+        .unwrap();
+        run_global_matrix(GlobalMatrixConfig {
+            contigs_path: cs.clone(),
+            pairs_pqs: None,
+            pairs_file: Some(pf.clone()),
+            concat_pqs: None,
+            min_mapq: 0,
+            end_window: 500_000,
+            decay_scale: 250_000.0,
+            max_order: 16,
+            min_count: 1,
+            out_pairs: dir.join("unused.tsv"),
+            out_nodes: dir.join("unused.nodes"),
+            bipartite_a: Some(set_a.clone()),
+            bipartite_b: Some(set_b.clone()),
+            same_group: None,
+            counts_bin: Some(tsv_q0.clone()),
+            counts_bin_q1: Some(tsv_q1.clone()),
+            q1_min_mapq: 1,
+            pairs_4end_bin: None,
+            threads: 2,
+        })
+        .unwrap();
+        assert_eq!(read_tcgm(&pqs_q0), read_tcgm(&tsv_q0));
+        assert_eq!(read_tcgm(&pqs_q1), read_tcgm(&tsv_q1));
+        assert_eq!(read_tcgm(&pqs_q0), vec![(0, 1, 25), (0, 2, 35), (1, 3, 10)]);
+        assert_eq!(read_tcgm(&pqs_q1), vec![(0, 1, 10), (0, 2, 22)]);
+
+        // 2. 4-end bin from multi-RG PQS vs TSV reference (tests id1 > id2 LR/RL swap too!)
+        let pqs_4e = dir.join("pqs_4e.bin");
+        let tsv_4e = dir.join("tsv_4e.bin");
+        run_global_matrix(GlobalMatrixConfig {
+            contigs_path: cs.clone(),
+            pairs_pqs: Some(dir.join("p.pairs.pqs")),
+            pairs_file: None,
+            concat_pqs: None,
+            min_mapq: 0,
+            end_window: 500_000,
+            decay_scale: 250_000.0,
+            max_order: 16,
+            min_count: 1,
+            out_pairs: dir.join("unused.tsv"),
+            out_nodes: dir.join("unused.nodes"),
+            bipartite_a: Some(set_a.clone()),
+            bipartite_b: Some(set_b.clone()),
+            same_group: None,
+            counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
+            pairs_4end_bin: Some(pqs_4e.clone()),
+            threads: 2,
+        })
+        .unwrap();
+        run_global_matrix(GlobalMatrixConfig {
+            contigs_path: cs,
+            pairs_pqs: None,
+            pairs_file: Some(pf),
+            concat_pqs: None,
+            min_mapq: 0,
+            end_window: 500_000,
+            decay_scale: 250_000.0,
+            max_order: 16,
+            min_count: 1,
+            out_pairs: dir.join("unused.tsv"),
+            out_nodes: dir.join("unused.nodes"),
+            bipartite_a: Some(set_a),
+            bipartite_b: Some(set_b),
+            same_group: None,
+            counts_bin: None,
+            counts_bin_q1: None,
+            q1_min_mapq: 1,
+            pairs_4end_bin: Some(tsv_4e.clone()),
+            threads: 2,
+        })
+        .unwrap();
+        let r_pqs = read_tc4e(&pqs_4e);
+        let r_tsv = read_tc4e(&tsv_4e);
+        assert_eq!(r_pqs.len(), r_tsv.len());
+        for (a, b) in r_pqs.iter().zip(r_tsv.iter()) {
+            assert_eq!((a.0, a.1), (b.0, b.1));
+            assert!((a.2 - b.2).abs() < 1e-12);
+            for j in 0..4 {
+                assert!(
+                    (a.3[j] - b.3[j]).abs() < 1e-9,
+                    "pair ({},{}) end {} mismatch: {} vs {}",
+                    a.0,
+                    a.1,
+                    j,
+                    a.3[j],
+                    b.3[j]
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
