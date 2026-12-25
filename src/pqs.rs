@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,70 @@ struct Contact {
     c2: u32,
     p1: u64,
     p2: u64,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct Contact32 {
+    c1: u32,
+    c2: u32,
+    p1: u32,
+    p2: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct FastDivU32 {
+    mult: u64,
+    shift: u32,
+}
+
+impl FastDivU32 {
+    fn new(divisor: u32) -> Self {
+        assert!(divisor > 0, "divisor must be non-zero");
+        if divisor.is_power_of_two() {
+            Self {
+                mult: 1,
+                shift: divisor.trailing_zeros(),
+            }
+        } else {
+            let shift = 32 + divisor.ilog2() + 1;
+            let mult =
+                (((1u128 << shift) + u128::from(divisor) - 1) / u128::from(divisor)) as u64;
+            Self { mult, shift }
+        }
+    }
+
+    #[inline(always)]
+    fn div(self, n: u32) -> u32 {
+        ((u128::from(n) * u128::from(self.mult)) >> self.shift) as u32
+    }
+}
+
+#[inline(always)]
+fn fast_pair_shard(c1: u32, c2: u32, num_shards: usize) -> usize {
+    debug_assert!(num_shards.is_power_of_two());
+    let h = (u64::from(c1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(c2).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((h >> 32) as usize) & (num_shards - 1)
+}
+
+#[inline]
+fn append_depth_line(
+    buf: &mut Vec<u8>,
+    itoa_buf: &mut itoa::Buffer,
+    contig: &str,
+    bin_start: usize,
+    bin_end: usize,
+    count: usize,
+) {
+    buf.extend_from_slice(contig.as_bytes());
+    buf.push(b'\t');
+    buf.extend_from_slice(itoa_buf.format(bin_start).as_bytes());
+    buf.push(b'\t');
+    buf.extend_from_slice(itoa_buf.format(bin_end).as_bytes());
+    buf.push(b'\t');
+    buf.extend_from_slice(itoa_buf.format(count).as_bytes());
+    buf.push(b'\n');
 }
 
 const CN_INFO_FILE: &str = "cn.info";
@@ -368,6 +432,19 @@ fn read_clm_shard(path: &Path, required_columns: &[&str]) -> PolarsResult<DataFr
 }
 
 fn shuffled_distances(mut distances: Vec<u64>, c1: u32, c2: u32, orientation: u8) -> Vec<u64> {
+    shuffled_distances_in_place(&mut distances, c1, c2, orientation);
+    distances
+}
+
+fn shuffled_distances_in_place<T: Ord>(
+    distances: &mut [T],
+    c1: u32,
+    c2: u32,
+    orientation: u8,
+) {
+    if distances.len() <= 1 {
+        return;
+    }
     // Sorting first makes the seeded shuffle independent of input shard scheduling.
     distances.sort_unstable();
     let mut hasher = XxHash64::with_seed(CN_DISTRIBUTION_SEED);
@@ -375,7 +452,216 @@ fn shuffled_distances(mut distances: Vec<u64>, c1: u32, c2: u32, orientation: u8
     c2.hash(&mut hasher);
     orientation.hash(&mut hasher);
     distances.shuffle(&mut rand::rngs::SmallRng::seed_from_u64(hasher.finish()));
-    distances
+}
+
+const PARQUET_WHOLE_FILE_READ_LIMIT: u64 = 128 * 1024 * 1024;
+const PARQUET_PREFETCH_MERGE_GAP: u64 = 256 * 1024;
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn fadvise_sequential(file: &File) {
+    use std::os::fd::AsRawFd;
+    const POSIX_FADV_SEQUENTIAL: i32 = 2;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_SEQUENTIAL);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub(crate) fn fadvise_sequential(_file: &File) {}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn fadvise_willneed(file: &File, offset: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    const POSIX_FADV_WILLNEED: i32 = 3;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    if len == 0 {
+        return;
+    }
+    if let (Ok(off), Ok(l)) = (i64::try_from(offset), i64::try_from(len)) {
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), off, l, POSIX_FADV_WILLNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub(crate) fn fadvise_willneed(_file: &File, _offset: u64, _len: u64) {}
+
+pub(crate) fn collect_parquet_column_spans(
+    metadata: &polars::prelude::FileMetadata,
+    columns: &[String],
+) -> (u64, Vec<(u64, u64)>) {
+    let mut raw: Vec<(u64, u64)> = Vec::new();
+    let mut selected_bytes = 0u64;
+    for rg in &metadata.row_groups {
+        if rg.num_rows() == 0 {
+            continue;
+        }
+        for col in rg.parquet_columns() {
+            let path = &col.descriptor().path_in_schema;
+            if path.len() != 1 || !columns.iter().any(|c| c == path[0].as_str()) {
+                continue;
+            }
+            let meta = col.metadata();
+            let len = meta.total_compressed_size.max(0) as u64;
+            if len == 0 {
+                continue;
+            }
+            let start = meta
+                .dictionary_page_offset
+                .map_or(meta.data_page_offset, |d| d.min(meta.data_page_offset))
+                .max(0) as u64;
+            selected_bytes = selected_bytes.saturating_add(len);
+            raw.push((start, start.saturating_add(len)));
+        }
+    }
+    if raw.is_empty() {
+        return (0, raw);
+    }
+    raw.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(PARQUET_PREFETCH_MERGE_GAP) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    (selected_bytes, merged)
+}
+
+pub(crate) fn fadvise_parquet_columns(
+    file: &File,
+    metadata: &polars::prelude::FileMetadata,
+    columns: &[String],
+) -> u64 {
+    let (selected_bytes, spans) = collect_parquet_column_spans(metadata, columns);
+    for (s, e) in spans {
+        fadvise_willneed(file, s, e.saturating_sub(s));
+    }
+    selected_bytes
+}
+
+fn for_each_pqs_row_group<F>(
+    path: &Path,
+    required_columns: &[&str],
+    include_optional_mapq: bool,
+    mut on_frame: F,
+) -> anyResult<()>
+where
+    F: FnMut(DataFrame) -> anyResult<()>,
+{
+    let mut file = File::open(path)?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut probe =
+        ParquetReader::new(file.try_clone()?).read_parallel(ParallelStrategy::None);
+    let schema = probe.schema()?;
+    let mut columns: Vec<String> = required_columns
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
+    if include_optional_mapq && schema.contains("mapq") {
+        columns.push("mapq".to_owned());
+    }
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let metadata = probe.get_metadata()?.clone();
+    let num_row_groups = metadata.row_groups.len();
+    if num_row_groups == 0 {
+        return Ok(());
+    }
+
+    let (selected_bytes, spans) = collect_parquet_column_spans(&metadata, &columns);
+    // When selected columns cover >= 75% of a moderate shard, one sequential read into
+    // memory avoids cross-row-group disk seeks and repeated syscalls on cold HDDs.
+    if file_len > 0
+        && file_len <= PARQUET_WHOLE_FILE_READ_LIMIT
+        && selected_bytes.saturating_mul(4) >= file_len.saturating_mul(3)
+    {
+        drop(probe);
+        file.seek(SeekFrom::Start(0))?;
+        fadvise_sequential(&file);
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut bytes)?;
+        drop(file);
+        if num_row_groups == 1 {
+            let mut reader = ParquetReader::new(Cursor::new(bytes.as_slice()))
+                .with_columns(Some(columns))
+                .read_parallel(ParallelStrategy::None);
+            reader.set_metadata(metadata);
+            let df = reader.finish()?;
+            if df.height() > 0 {
+                on_frame(df)?;
+            }
+            return Ok(());
+        }
+        let mut template = (*metadata).clone();
+        template.row_groups.clear();
+        for group in &metadata.row_groups {
+            if group.num_rows() == 0 {
+                continue;
+            }
+            let mut one = template.clone();
+            one.num_rows = group.num_rows();
+            one.row_groups = vec![group.clone()];
+            let mut reader = ParquetReader::new(Cursor::new(bytes.as_slice()))
+                .with_columns(Some(columns.clone()))
+                .read_parallel(ParallelStrategy::None);
+            reader.set_metadata(Arc::new(one));
+            let df = reader.finish()?;
+            if df.height() > 0 {
+                on_frame(df)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Partial projection or large shard: prefetch merged column spans asynchronously
+    // before decoding, and reuse the single open file handle across row groups.
+    for (s, e) in spans {
+        fadvise_willneed(&file, s, e.saturating_sub(s));
+    }
+    if num_row_groups == 1 {
+        let df = probe.with_columns(Some(columns)).finish()?;
+        if df.height() > 0 {
+            on_frame(df)?;
+        }
+        return Ok(());
+    }
+    drop(probe);
+    let mut template = (*metadata).clone();
+    template.row_groups.clear();
+    for group in &metadata.row_groups {
+        if group.num_rows() == 0 {
+            continue;
+        }
+        let mut one = template.clone();
+        one.num_rows = group.num_rows();
+        one.row_groups = vec![group.clone()];
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut reader = ParquetReader::new(f)
+            .with_columns(Some(columns.clone()))
+            .read_parallel(ParallelStrategy::None);
+        reader.set_metadata(Arc::new(one));
+        let df = reader.finish()?;
+        if df.height() > 0 {
+            on_frame(df)?;
+        }
+    }
+    Ok(())
 }
 
 struct Components {
@@ -1864,213 +2150,469 @@ impl PQS {
         raw_source_indices.sort_unstable();
 
         let compute_depth = output_depth || (!disable_filter && max_depth_ratio > 0.0);
-        let depth: Vec<Vec<AtomicU32>> = if compute_depth {
-            contig_lengths
-                .iter()
-                .map(|size| {
-                    let bins = size / binsize + 1;
-                    (0..bins).map(|_| AtomicU32::new(0)).collect()
+        let mut depth_offsets = Vec::with_capacity(if compute_depth { contig_lengths.len() } else { 0 });
+        let mut depth_num_bins = Vec::with_capacity(if compute_depth { contig_lengths.len() } else { 0 });
+        let mut total_bins = 0usize;
+        if compute_depth {
+            for &size in &contig_lengths {
+                let bins = (size / binsize + 1) as usize;
+                depth_offsets.push(total_bins);
+                depth_num_bins.push(bins);
+                total_bins = total_bins
+                    .checked_add(bins)
+                    .context("pairs2clm depth bin array exceeds addressable memory")?;
+            }
+        }
+        let max_contig_length = contig_lengths.iter().copied().max().unwrap_or(0);
+        let use_u32_contacts = max_contig_length <= (u32::MAX as u64) / 2;
+        let fast_bin_div = if compute_depth {
+            FastDivU32::new(binsize as u32)
+        } else {
+            FastDivU32::new(1)
+        };
+        let need_mapq = min_mapq > 1 || (min_mapq == 0 && q0_sample_prob < 1.0);
+        let num_shards = 128usize;
+
+        enum ClmShards {
+            U32(Vec<Vec<Contact32>>),
+            U64(Vec<Vec<Contact>>),
+        }
+
+        let worker_count = threads.max(1).min(files.len().max(1));
+        let next_file = AtomicUsize::new(0);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let mut worker_depths: Vec<Vec<u32>> = Vec::with_capacity(worker_count);
+        let mut worker_cis: Vec<HashMap<(u32, u8, u8), u32>> = Vec::with_capacity(worker_count);
+        let mut worker_shards_u32: Vec<Vec<Vec<Contact32>>> = Vec::new();
+        let mut worker_shards_u64: Vec<Vec<Vec<Contact>>> = Vec::new();
+
+        let worker_results: Vec<(
+            Vec<u32>,
+            HashMap<(u32, u8, u8), u32>,
+            Vec<Vec<Contact32>>,
+            Vec<Vec<Contact>>,
+        )> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local_depth = if compute_depth {
+                            vec![0u32; total_bins]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut local_cis_splits: HashMap<(u32, u8, u8), u32> = HashMap::new();
+                        let mut worker_use_u32 = use_u32_contacts;
+                        let mut local_u32 = if worker_use_u32 {
+                            vec![Vec::<Contact32>::new(); num_shards]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut local_u64 = if !worker_use_u32 {
+                            vec![Vec::<Contact>::new(); num_shards]
+                        } else {
+                            Vec::new()
+                        };
+
+                        let mut lookup1 = Vec::<u32>::new();
+                        let mut lookup2 = Vec::<u32>::new();
+
+                        loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let file_idx = next_file.fetch_add(1, Ordering::Relaxed);
+                            if file_idx >= files.len() {
+                                break;
+                            }
+                            let file = &files[file_idx];
+                            let mut rng = rand::rngs::SmallRng::seed_from_u64(42);
+                            let step = for_each_pqs_row_group(
+                                file,
+                                &["chrom1", "chrom2", "pos1", "pos2"],
+                                need_mapq,
+                                |mut df| -> anyResult<()> {
+                                    df.align_chunks();
+                                    let c1_col = df.column("chrom1")?.categorical()?;
+                                    let c2_col = df.column("chrom2")?.categorical()?;
+                                    let p1_series = df.column("pos1")?;
+                                    let p2_series = df.column("pos2")?;
+                                    let mapq_col = if need_mapq {
+                                        df.column("mapq").ok().map(Column::u8).transpose()?
+                                    } else {
+                                        None
+                                    };
+
+                                    let build_lookup =
+                                        |cat: &CategoricalChunked, lookup: &mut Vec<u32>| {
+                                            let rev = cat.get_rev_map();
+                                            let max_id = cat.physical().max().unwrap_or(0) as usize;
+                                            lookup.clear();
+                                            lookup.resize(max_id + 1, u32::MAX);
+                                            for i in 0..=max_id {
+                                                if let Some(name) = rev.get_optional(i as u32) {
+                                                    if let Some(&idx) = contig_idx.get(name) {
+                                                        lookup[i] = idx;
+                                                    }
+                                                }
+                                            }
+                                        };
+                                    build_lookup(c1_col, &mut lookup1);
+                                    build_lookup(c2_col, &mut lookup2);
+
+                                    let phys1_ca = c1_col.physical();
+                                    let phys2_ca = c2_col.physical();
+
+                                    macro_rules! record_pair {
+                                        ($idx1:expr, $idx2:expr, $pos1_u64:expr, $pos2_u64:expr, $pos_is_u32:expr) => {{
+                                            let idx1 = $idx1;
+                                            let idx2 = $idx2;
+                                            if compute_depth {
+                                                let b1 = if $pos_is_u32 {
+                                                    fast_bin_div.div($pos1_u64 as u32) as usize
+                                                } else {
+                                                    ($pos1_u64 / binsize) as usize
+                                                };
+                                                let i1 = idx1 as usize;
+                                                if b1 < depth_num_bins[i1] {
+                                                    let cell = &mut local_depth[depth_offsets[i1] + b1];
+                                                    *cell = cell.wrapping_add(1);
+                                                }
+                                                let b2 = if $pos_is_u32 {
+                                                    fast_bin_div.div($pos2_u64 as u32) as usize
+                                                } else {
+                                                    ($pos2_u64 / binsize) as usize
+                                                };
+                                                let i2 = idx2 as usize;
+                                                if b2 < depth_num_bins[i2] {
+                                                    let cell = &mut local_depth[depth_offsets[i2] + b2];
+                                                    *cell = cell.wrapping_add(1);
+                                                }
+                                            }
+                                            if idx1 == idx2 {
+                                                if output_split_contacts {
+                                                    let half = contig_lengths[idx1 as usize] / 2;
+                                                    let split1 =
+                                                        ($pos1_u64).checked_div(half).unwrap_or(0) as u8;
+                                                    let split2 =
+                                                        ($pos2_u64).checked_div(half).unwrap_or(0) as u8;
+                                                    *local_cis_splits
+                                                        .entry((idx1, split1, split2))
+                                                        .or_insert(0u32) += 1;
+                                                }
+                                            } else {
+                                                let (fc1, fp1, fc2, fp2) = if idx1 <= idx2 {
+                                                    (idx1, $pos1_u64, idx2, $pos2_u64)
+                                                } else {
+                                                    (idx2, $pos2_u64, idx1, $pos1_u64)
+                                                };
+                                                let shard_idx = fast_pair_shard(fc1, fc2, num_shards);
+                                                if worker_use_u32 {
+                                                    if !$pos_is_u32
+                                                        && (fp1 > u32::MAX as u64
+                                                            || fp2 > u32::MAX as u64)
+                                                    {
+                                                        worker_use_u32 = false;
+                                                        local_u64 = local_u32
+                                                            .drain(..)
+                                                            .map(|bucket| {
+                                                                bucket
+                                                                    .into_iter()
+                                                                    .map(|c| Contact {
+                                                                        c1: c.c1,
+                                                                        c2: c.c2,
+                                                                        p1: u64::from(c.p1),
+                                                                        p2: u64::from(c.p2),
+                                                                    })
+                                                                    .collect()
+                                                            })
+                                                            .collect();
+                                                        local_u64[shard_idx].push(Contact {
+                                                            c1: fc1,
+                                                            c2: fc2,
+                                                            p1: fp1,
+                                                            p2: fp2,
+                                                        });
+                                                    } else {
+                                                        local_u32[shard_idx].push(Contact32 {
+                                                            c1: fc1,
+                                                            c2: fc2,
+                                                            p1: fp1 as u32,
+                                                            p2: fp2 as u32,
+                                                        });
+                                                    }
+                                                } else {
+                                                    local_u64[shard_idx].push(Contact {
+                                                        c1: fc1,
+                                                        c2: fc2,
+                                                        p1: fp1,
+                                                        p2: fp2,
+                                                    });
+                                                }
+                                            }
+                                        }};
+                                    }
+
+                                    macro_rules! load_coordinate_chunks {
+                                        ($p1_col:expr, $p2_col:expr, $pos_is_u32:expr) => {{
+                                            let mut mapq_chunks =
+                                                mapq_col.map(|mq| mq.downcast_iter());
+                                            for (((c1, c2), p1), p2) in phys1_ca
+                                                .downcast_iter()
+                                                .zip(phys2_ca.downcast_iter())
+                                                .zip($p1_col.downcast_iter())
+                                                .zip($p2_col.downcast_iter())
+                                            {
+                                                let mq_chunk = mapq_chunks
+                                                    .as_mut()
+                                                    .map(|chunks| chunks.next().unwrap());
+                                                let c1s = c1.values().as_slice();
+                                                let c2s = c2.values().as_slice();
+                                                let p1s = p1.values().as_slice();
+                                                let p2s = p2.values().as_slice();
+                                                if let Some(mq) = mq_chunk {
+                                                    let mqs = mq.values().as_slice();
+                                                    if min_mapq == 0 {
+                                                        for i in 0..c1s.len() {
+                                                            let m = mqs[i];
+                                                            if m == 0
+                                                                && q0_sample_prob < 1.0
+                                                                && !rng.gen_bool(q0_sample_prob)
+                                                            {
+                                                                continue;
+                                                            }
+                                                            let idx1 = lookup1[c1s[i] as usize];
+                                                            let idx2 = lookup2[c2s[i] as usize];
+                                                            if idx1 != u32::MAX
+                                                                && idx2 != u32::MAX
+                                                            {
+                                                                record_pair!(
+                                                                    idx1,
+                                                                    idx2,
+                                                                    p1s[i] as u64,
+                                                                    p2s[i] as u64,
+                                                                    $pos_is_u32
+                                                                );
+                                                            }
+                                                        }
+                                                    } else {
+                                                        for i in 0..c1s.len() {
+                                                            if mqs[i] < min_quality {
+                                                                continue;
+                                                            }
+                                                            let idx1 = lookup1[c1s[i] as usize];
+                                                            let idx2 = lookup2[c2s[i] as usize];
+                                                            if idx1 != u32::MAX
+                                                                && idx2 != u32::MAX
+                                                            {
+                                                                record_pair!(
+                                                                    idx1,
+                                                                    idx2,
+                                                                    p1s[i] as u64,
+                                                                    p2s[i] as u64,
+                                                                    $pos_is_u32
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for i in 0..c1s.len() {
+                                                        let idx1 = lookup1[c1s[i] as usize];
+                                                        let idx2 = lookup2[c2s[i] as usize];
+                                                        if idx1 != u32::MAX && idx2 != u32::MAX {
+                                                            record_pair!(
+                                                                idx1,
+                                                                idx2,
+                                                                p1s[i] as u64,
+                                                                p2s[i] as u64,
+                                                                $pos_is_u32
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }};
+                                    }
+
+                                    match (p1_series.dtype(), p2_series.dtype()) {
+                                        (DataType::UInt32, DataType::UInt32) => {
+                                            load_coordinate_chunks!(
+                                                p1_series.u32().unwrap(),
+                                                p2_series.u32().unwrap(),
+                                                true
+                                            )
+                                        }
+                                        (DataType::UInt32, DataType::UInt64) => {
+                                            load_coordinate_chunks!(
+                                                p1_series.u32().unwrap(),
+                                                p2_series.u64().unwrap(),
+                                                false
+                                            )
+                                        }
+                                        (DataType::UInt64, DataType::UInt32) => {
+                                            load_coordinate_chunks!(
+                                                p1_series.u64().unwrap(),
+                                                p2_series.u32().unwrap(),
+                                                false
+                                            )
+                                        }
+                                        (DataType::UInt64, DataType::UInt64) => {
+                                            load_coordinate_chunks!(
+                                                p1_series.u64().unwrap(),
+                                                p2_series.u64().unwrap(),
+                                                false
+                                            )
+                                        }
+                                        (p1_dtype, p2_dtype) => {
+                                            log::error!(
+                                                "Unsupported coordinate types in {}: pos1={}, pos2={}; expected UInt32 or UInt64",
+                                                file.display(),
+                                                p1_dtype,
+                                                p2_dtype
+                                            );
+                                            return Ok(());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .with_context(|| format!("failed to read PQS shard {}", file.display()));
+
+                            if let Err(err) = step {
+                                aborted.store(true, Ordering::Relaxed);
+                                let mut guard = first_error.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                                break;
+                            }
+                        }
+
+                        (local_depth, local_cis_splits, local_u32, local_u64)
+                    })
                 })
-                .collect()
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        if let Some(err) = first_error.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        let all_u32 = worker_results.iter().all(|(_, _, _, su64)| su64.is_empty());
+        for (d, cis, su32, su64) in worker_results {
+            if compute_depth {
+                worker_depths.push(d);
+            }
+            if !cis.is_empty() {
+                worker_cis.push(cis);
+            }
+            if all_u32 {
+                worker_shards_u32.push(su32);
+            } else if !su64.is_empty() {
+                worker_shards_u64.push(su64);
+            } else if !su32.is_empty() {
+                worker_shards_u64.push(
+                    su32.into_iter()
+                        .map(|bucket| {
+                            bucket
+                                .into_iter()
+                                .map(|c| Contact {
+                                    c1: c.c1,
+                                    c2: c.c2,
+                                    p1: u64::from(c.p1),
+                                    p2: u64::from(c.p2),
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                );
+            }
+        }
+
+        let depth: Vec<u32> = if compute_depth {
+            let mut merged = worker_depths
+                .pop()
+                .unwrap_or_else(|| vec![0u32; total_bins]);
+            for part in worker_depths {
+                for (dst, src) in merged.iter_mut().zip(part) {
+                    *dst = dst.wrapping_add(src);
+                }
+            }
+            merged
         } else {
             Vec::new()
         };
-        let cis_split_counts = Mutex::new(HashMap::new());
-        let num_shards = 128;
-        let shards: Arc<Vec<Mutex<Vec<Contact>>>> = Arc::new(
-            (0..num_shards)
-                .map(|_| Mutex::new(Vec::new()))
-                .collect(),
-        );
-        let contig_idx = Arc::new(contig_idx);
 
-        let single_reader = files.len() == 1 || rayon::current_num_threads() == 1;
-        files.par_iter().try_for_each(|file| -> anyResult<()> {
-            let mut df = read_clm_shard(file, &["chrom1", "chrom2", "pos1", "pos2"])
-                .with_context(|| format!("failed to read PQS shard {}", file.display()))?;
-            if df.height() == 0 {
-                return Ok(());
+        let mut cis_split_counts: HashMap<(u32, u8, u8), u32> = HashMap::new();
+        for part in worker_cis {
+            for (key, count) in part {
+                *cis_split_counts.entry(key).or_insert(0u32) += count;
             }
-            // The coordinate loop indexes the same chunk and row in every column.
-            df.align_chunks();
-            let c1_col = df.column("chrom1")?.categorical()?;
-            let c2_col = df.column("chrom2")?.categorical()?;
-            let p1_series = df.column("pos1")?;
-            let p2_series = df.column("pos2")?;
-            let mapq_col = df.column("mapq").ok().map(Column::u8).transpose()?;
-
-            let rev1 = c1_col.get_rev_map();
-            let phys1_ca = c1_col.physical();
-            let max_id1 = phys1_ca.max().unwrap_or(0) as usize;
-            let mut lookup1 = vec![u32::MAX; max_id1 + 1];
-            for i in 0..=max_id1 {
-                if let Some(name) = rev1.get_optional(i as u32) {
-                    if let Some(&idx) = contig_idx.get(name) {
-                        lookup1[i] = idx;
-                    }
-                }
-            }
-
-            let rev2 = c2_col.get_rev_map();
-            let phys2_ca = c2_col.physical();
-            let max_id2 = phys2_ca.max().unwrap_or(0) as usize;
-            let mut lookup2 = vec![u32::MAX; max_id2 + 1];
-            for i in 0..=max_id2 {
-                if let Some(name) = rev2.get_optional(i as u32) {
-                    if let Some(&idx) = contig_idx.get(name) {
-                        lookup2[i] = idx;
-                    }
-                }
-            }
-
-            let mut local_shards = vec![Vec::<Contact>::new(); num_shards];
-            let mut local_cis_splits = HashMap::new();
-            let mut local_depth = HashMap::new();
-
-            let seed = 42;
-            let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
-            macro_rules! load_coordinate_chunks {
-                ($p1_col:expr, $p2_col:expr) => {{
-                    let mut mapq_chunks = mapq_col.map(|mq| mq.downcast_iter());
-                    phys1_ca
-                        .downcast_iter()
-                        .zip(phys2_ca.downcast_iter())
-                        .zip($p1_col.downcast_iter())
-                        .zip($p2_col.downcast_iter())
-                        .for_each(|(((c1, c2), p1), p2)| {
-                            let mq_chunk = mapq_chunks.as_mut().map(|chunks| chunks.next().unwrap());
-                            for i in 0..c1.len() {
-                                if let Some(mq) = mq_chunk {
-                                    let m = mq.value(i);
-                                    if m == 0 && min_mapq == 0 {
-                                        if q0_sample_prob < 1.0 && !rng.gen_bool(q0_sample_prob) {
-                                            continue;
-                                        }
-                                    } else if m < min_quality {
-                                        continue;
-                                    }
-                                }
-
-                                let idx1 = lookup1[c1.value(i) as usize];
-                                let idx2 = lookup2[c2.value(i) as usize];
-                                if idx1 != u32::MAX && idx2 != u32::MAX {
-                                    let pos1 = p1.value(i) as u64;
-                                    let pos2 = p2.value(i) as u64;
-                                    if compute_depth {
-                                        for (id, pos) in [(idx1, pos1), (idx2, pos2)] {
-                                            let bin = (pos / binsize) as usize;
-                                            if single_reader {
-                                                // This file reader owns all depth updates.
-                                                if let Some(cell) = depth[id as usize].get(bin) {
-                                                    let count = cell.load(Ordering::Relaxed);
-                                                    cell.store(count.wrapping_add(1), Ordering::Relaxed);
-                                                }
-                                            } else {
-                                                let count = local_depth.entry((id, bin)).or_insert(0u32);
-                                                *count = count.wrapping_add(1);
-                                            }
-                                        }
-                                    }
-                                    if idx1 == idx2 {
-                                        if output_split_contacts {
-                                            let half = contig_lengths[idx1 as usize] / 2;
-                                            // Keep endpoint order and terminal split indices. A zero
-                                            // half-length is checked after the global count threshold.
-                                            let split1 = pos1.checked_div(half).unwrap_or(0) as u8;
-                                            let split2 = pos2.checked_div(half).unwrap_or(0) as u8;
-                                            *local_cis_splits
-                                                .entry((idx1, split1, split2))
-                                                .or_insert(0u32) += 1;
-                                        }
-                                        continue;
-                                    }
-                                    let (fc1, fp1, fc2, fp2) = if idx1 <= idx2 {
-                                        (idx1, pos1, idx2, pos2)
-                                    } else {
-                                        (idx2, pos2, idx1, pos1)
-                                    };
-
-                                    let contact = Contact {
-                                        c1: fc1,
-                                        c2: fc2,
-                                        p1: fp1,
-                                        p2: fp2,
-                                    };
-                                    let mut s = XxHash64::default();
-                                    (fc1, fc2).hash(&mut s);
-                                    let shard_idx =
-                                        (s.finish() % num_shards as u128 as u64) as usize;
-                                    local_shards[shard_idx].push(contact);
-                                }
-                            }
-                        });
-                }};
-            }
-
-            match (p1_series.dtype(), p2_series.dtype()) {
-                (DataType::UInt32, DataType::UInt32) => {
-                    load_coordinate_chunks!(p1_series.u32().unwrap(), p2_series.u32().unwrap())
-                }
-                (DataType::UInt32, DataType::UInt64) => {
-                    load_coordinate_chunks!(p1_series.u32().unwrap(), p2_series.u64().unwrap())
-                }
-                (DataType::UInt64, DataType::UInt32) => {
-                    load_coordinate_chunks!(p1_series.u64().unwrap(), p2_series.u32().unwrap())
-                }
-                (DataType::UInt64, DataType::UInt64) => {
-                    load_coordinate_chunks!(p1_series.u64().unwrap(), p2_series.u64().unwrap())
-                }
-                (p1_dtype, p2_dtype) => {
-                    log::error!(
-                        "Unsupported coordinate types in {}: pos1={}, pos2={}; expected UInt32 or UInt64",
-                        file.display(),
-                        p1_dtype,
-                        p2_dtype
-                    );
-                    return Ok(());
-                }
-            }
-
-            for ((id, bin), count) in local_depth {
-                if let Some(cell) = depth[id as usize].get(bin) {
-                    cell.fetch_add(count, Ordering::Relaxed);
-                }
-            }
-            if !local_cis_splits.is_empty() {
-                let mut totals = cis_split_counts.lock().unwrap();
-                for (key, count) in local_cis_splits {
-                    *totals.entry(key).or_insert(0u32) += count;
-                }
-            }
-            for (idx, local_vec) in local_shards.into_iter().enumerate() {
-                if local_vec.is_empty() {
-                    continue;
-                }
-                let mut lock = shards[idx].lock().unwrap();
-                if lock.is_empty() {
-                    *lock = local_vec;
-                } else {
-                    lock.extend(local_vec);
-                }
-            }
-            Ok(())
-        })?;
-
-        let shards = Arc::try_unwrap(shards).expect("Arc unwrap failed");
-        let mut shards: Vec<Vec<Contact>> = shards
-            .into_iter()
-            .map(|m| m.into_inner().unwrap())
-            .collect();
+        }
 
         log::info!("Sorting contacts per shard...");
         let sort_started = Instant::now();
-        shards.par_iter_mut().for_each(|shard_contacts| {
-            // Downstream processing only requires equal contig pairs to be
-            // contiguous. Sorting positions within a pair is expensive and
-            // does not affect CLM distance semantics.
-            shard_contacts
-                .sort_unstable_by(|left, right| (left.c1, left.c2).cmp(&(right.c1, right.c2)));
-        });
+        let shards = if all_u32 {
+            let mut per_shard_parts: Vec<Vec<Vec<Contact32>>> =
+                (0..num_shards).map(|_| Vec::with_capacity(worker_shards_u32.len())).collect();
+            for mut worker_vec in worker_shards_u32 {
+                for (shard_idx, bucket) in worker_vec.drain(..).enumerate() {
+                    if !bucket.is_empty() {
+                        per_shard_parts[shard_idx].push(bucket);
+                    }
+                }
+            }
+            let merged_sorted: Vec<Vec<Contact32>> = per_shard_parts
+                .into_par_iter()
+                .map(|mut parts| {
+                    let mut combined = if parts.len() == 1 {
+                        parts.pop().unwrap()
+                    } else {
+                        let total: usize = parts.iter().map(Vec::len).sum();
+                        let mut out = Vec::with_capacity(total);
+                        for part in parts {
+                            out.extend(part);
+                        }
+                        out
+                    };
+                    combined.sort_unstable_by(|left, right| {
+                        (left.c1, left.c2).cmp(&(right.c1, right.c2))
+                    });
+                    combined
+                })
+                .collect();
+            ClmShards::U32(merged_sorted)
+        } else {
+            let mut per_shard_parts: Vec<Vec<Vec<Contact>>> =
+                (0..num_shards).map(|_| Vec::with_capacity(worker_shards_u64.len())).collect();
+            for mut worker_vec in worker_shards_u64 {
+                for (shard_idx, bucket) in worker_vec.drain(..).enumerate() {
+                    if !bucket.is_empty() {
+                        per_shard_parts[shard_idx].push(bucket);
+                    }
+                }
+            }
+            let merged_sorted: Vec<Vec<Contact>> = per_shard_parts
+                .into_par_iter()
+                .map(|mut parts| {
+                    let mut combined = if parts.len() == 1 {
+                        parts.pop().unwrap()
+                    } else {
+                        let total: usize = parts.iter().map(Vec::len).sum();
+                        let mut out = Vec::with_capacity(total);
+                        for part in parts {
+                            out.extend(part);
+                        }
+                        out
+                    };
+                    combined.sort_unstable_by(|left, right| {
+                        (left.c1, left.c2).cmp(&(right.c1, right.c2))
+                    });
+                    combined
+                })
+                .collect();
+            ClmShards::U64(merged_sorted)
+        };
         log::info!(
             "pairs2clm shard sorting completed in {:.3} s.",
             sort_started.elapsed().as_secs_f64()
@@ -2081,20 +2623,18 @@ impl PQS {
             let wtr = Arc::new(Mutex::new(writer));
 
             raw_source_indices.par_iter().for_each(|&source_idx| {
-                let bins = &depth[source_idx as usize];
+                let offset = depth_offsets[source_idx as usize];
+                let num_bins = depth_num_bins[source_idx as usize];
+                let source_size = contig_lengths[source_idx as usize] as usize;
                 let copies = copy_indices.get(&source_idx).unwrap();
                 let mut buffers = (0..copies.len())
-                    .map(|_| Vec::with_capacity(bins.len() * 50))
+                    .map(|_| Vec::with_capacity(num_bins * 32))
                     .collect::<Vec<_>>();
-                for (bin, cell) in bins.iter().enumerate() {
-                    let count = cell.load(Ordering::Relaxed);
+                let mut itoa_buf = itoa::Buffer::new();
+                for bin in 0..num_bins {
+                    let count = depth[offset + bin];
                     let bin_start = bin * binsize as usize;
-                    let mut bin_end = bin_start + binsize as usize;
-
-                    let source_size = idx_contig_sizes.get(&source_idx).unwrap().1;
-                    if bin_end > source_size as usize {
-                        bin_end = source_size as usize;
-                    }
+                    let bin_end = (bin_start + binsize as usize).min(source_size);
                     if bin_start == bin_end {
                         continue;
                     }
@@ -2102,13 +2642,14 @@ impl PQS {
                     let remainder = count as usize % copies.len();
                     for (copy_offset, &copy_idx) in copies.iter().enumerate() {
                         let copy_count = quotient + usize::from(copy_offset < remainder);
-                        let copy_name = &idx_contig_sizes.get(&copy_idx).unwrap().0;
-                        buffers[copy_offset].extend_from_slice(
-                            format!(
-                                "{}\t{}\t{}\t{}\n",
-                                copy_name, bin_start, bin_end, copy_count
-                            )
-                            .as_bytes(),
+                        let copy_name = &sorted_names[copy_idx as usize];
+                        append_depth_line(
+                            &mut buffers[copy_offset],
+                            &mut itoa_buf,
+                            copy_name,
+                            bin_start,
+                            bin_end,
+                            copy_count,
                         );
                     }
                 }
@@ -2127,26 +2668,18 @@ impl PQS {
             );
         }
 
-        let mut blacklist: HashSet<(u32, u32)> = HashSet::new();
+        let mut blacklist_bits: Vec<u64> = Vec::new();
+        let mut contig_has_blacklist: Vec<bool> = Vec::new();
+        let mut blacklist_count = 0usize;
 
         if !disable_filter && max_depth_ratio > 0.0 {
             log::info!("Identifying high depth regions...");
-            let mut bin_depths_flat = Vec::new();
-            for (c, bins) in depth.iter().enumerate() {
-                for (b, cell) in bins.iter().enumerate() {
-                    let val = cell.load(Ordering::Relaxed);
-                    if val > 0 {
-                        bin_depths_flat.push(((c as u32, b as u32), val));
-                    }
-                }
-            }
+            let mut depths: Vec<u32> = depth.iter().copied().filter(|&val| val > 0).collect();
 
-            if !bin_depths_flat.is_empty() {
-                let mut depths: Vec<u32> = bin_depths_flat.iter().map(|&(_, val)| val).collect();
+            if !depths.is_empty() {
                 depths.sort_unstable();
                 let n = depths.len();
-                let mid = n / 2;
-                let median_depth = depths[mid] as f64;
+                let median_depth = depths[n / 2] as f64;
 
                 let mut deviations: Vec<u32> = depths
                     .iter()
@@ -2162,18 +2695,30 @@ impl PQS {
                     threshold
                 );
 
-                for ((c, b), depth_val) in bin_depths_flat.iter() {
-                    if *depth_val as f64 > threshold {
-                        blacklist.insert((*c, *b));
+                blacklist_bits = vec![0u64; total_bins.div_ceil(64)];
+                contig_has_blacklist = vec![false; contig_lengths.len()];
+                for c in 0..contig_lengths.len() {
+                    let offset = depth_offsets[c];
+                    let num_bins = depth_num_bins[c];
+                    let mut has_any = false;
+                    for b in 0..num_bins {
+                        if depth[offset + b] as f64 > threshold {
+                            let idx = offset + b;
+                            blacklist_bits[idx >> 6] |= 1u64 << (idx & 63);
+                            has_any = true;
+                            blacklist_count += 1;
+                        }
                     }
+                    contig_has_blacklist[c] = has_any;
                 }
                 log::info!(
                     "Identified {} high depth bins out of {}.",
-                    blacklist.len(),
-                    bin_depths_flat.len()
+                    blacklist_count,
+                    n
                 );
             }
         }
+        drop(depth);
 
         let output_started = Instant::now();
         let write_split_count = |out: &mut dyn std::io::Write, c1, c2,
@@ -2199,7 +2744,7 @@ impl PQS {
         };
         let split_writer = if output_split_contacts {
             let mut w = BufWriter::new(common_writer(&format!("{output_prefix}.split.contacts.gz")));
-            for ((id, split1, split2), count) in cis_split_counts.into_inner().unwrap() {
+            for ((id, split1, split2), count) in cis_split_counts {
                 if count >= min_contacts && contig_lengths[id as usize] < 2 {
                     bail!(
                         "Cannot split contig {:?} shorter than two bases",
@@ -2230,10 +2775,6 @@ impl PQS {
         let generation_threads = total_output_threads - compression_threads;
 
         let clmb_writer = if output.ends_with(".clmb") {
-            let mut contigs = vec![String::new(); idx_contig_sizes.len()];
-            for (id, (name, _)) in &idx_contig_sizes {
-                contigs[*id as usize] = name.clone();
-            }
             log::info!(
                 "CLMB output thread budget: {} generation + {} compression = {} total.",
                 generation_threads,
@@ -2243,7 +2784,7 @@ impl PQS {
             Some(Arc::new(Mutex::new(
                 ClmbWriter::create_with_compression_threads(
                     output,
-                    &contigs,
+                    &sorted_names,
                     CLMB_DEFAULT_BLOCK_SIZE,
                     None,
                     None,
@@ -2258,7 +2799,15 @@ impl PQS {
         } else {
             None
         };
-        let blacklist = Arc::new(blacklist);
+        let has_blacklist = !disable_filter && blacklist_count > 0;
+        let is_blacklisted = |c: u32, bin: usize| -> bool {
+            let ci = c as usize;
+            if bin >= depth_num_bins[ci] {
+                return false;
+            }
+            let idx = depth_offsets[ci] + bin;
+            ((blacklist_bits[idx >> 6] >> (idx & 63)) & 1) != 0
+        };
 
         log::info!("Generating final .clm output from sorted shards...");
         let pool = rayon::ThreadPoolBuilder::new()
@@ -2266,167 +2815,515 @@ impl PQS {
             .build()
             .unwrap();
 
-        pool.install(|| {
-            shards.into_par_iter().for_each_init(
-                || {
-                    clmb_writer
-                        .as_ref()
-                        .map(|writer| ClmbBatchWriter::new(writer, CLMB_DEFAULT_BLOCK_SIZE))
-                },
-                |clmb_batch, shard_contacts| {
-                    if shard_contacts.is_empty() {
-                        return;
-                    }
-
-                    let mut local_split_buf = Vec::with_capacity(256 * 1024);
-                    let mut local_clm_buf = Vec::with_capacity(1024 * 1024);
-
-                    let mut i = 0;
-                    while i < shard_contacts.len() {
-                        let start_idx = i;
-                        let c1 = shard_contacts[start_idx].c1;
-                        let c2 = shard_contacts[start_idx].c2;
-
-                        while i < shard_contacts.len()
-                            && shard_contacts[i].c1 == c1
-                            && shard_contacts[i].c2 == c2
-                        {
-                            i += 1;
-                        }
-                        let end_idx = i;
-                        let group = &shard_contacts[start_idx..end_idx];
-
-                        let &(ref contig1, length1) = idx_contig_sizes.get(&c1).unwrap();
-                        let &(ref contig2, length2) = idx_contig_sizes.get(&c2).unwrap();
-
-                        if output_split_contacts && group.len() >= min_contacts as usize {
-                            let mut contact_hash = HashMap::new();
-                            for contact in group {
-                                let split1 = (contact.p1 / (length1 / 2)) as u8;
-                                let split2 = (contact.p2 / (length2 / 2)) as u8;
-                                *contact_hash.entry((split1, split2)).or_insert(0) += 1;
-                            }
-                            for (splits, count) in contact_hash {
-                                write_split_count(&mut local_split_buf, c1, c2, splits, count).unwrap();
-                            }
+        pool.install(|| match shards {
+            ClmShards::U32(shards_u32) => {
+                shards_u32.into_par_iter().for_each_init(
+                    || {
+                        clmb_writer
+                            .as_ref()
+                            .map(|writer| ClmbBatchWriter::new(writer, CLMB_DEFAULT_BLOCK_SIZE))
+                    },
+                    |clmb_batch, shard_contacts| {
+                        if shard_contacts.is_empty() {
+                            return;
                         }
 
-                        let filtered_vec: Vec<&Contact> =
-                            if !disable_filter && !blacklist.is_empty() {
-                                group
-                                    .iter()
-                                    .filter(|contact| {
-                                        let bin1 = contact.p1 / binsize;
-                                        let bin2 = contact.p2 / binsize;
-                                        !blacklist.contains(&(c1, bin1.try_into().unwrap()))
-                                            && !blacklist.contains(&(c2, bin2.try_into().unwrap()))
-                                    })
-                                    .collect()
-                            } else {
-                                group.iter().collect()
-                            };
-
-                        let count = filtered_vec.len();
-                        if count < min_contacts as usize {
-                            continue;
-                        }
-
-                        let copy_pairs =
-                            expanded_copy_pairs(c1, c2, &copy_indices, 0x434c_4d00_0000_0000);
-                        let quotient = count / copy_pairs.len();
-                        let remainder = count % copy_pairs.len();
-                        let mut output_buffer = clmb_batch
-                            .is_none()
-                            .then(|| String::with_capacity(count * 50));
+                        let mut local_split_buf = Vec::with_capacity(256 * 1024);
+                        let mut local_clm_buf = Vec::with_capacity(1024 * 1024);
+                        let mut filtered_buf: Vec<Contact32> = Vec::new();
+                        let mut distances_u32: Vec<u32> = Vec::new();
+                        let mut distances_u64: Vec<u64> = Vec::new();
                         let mut itoa_buf = itoa::Buffer::new();
-                        for orientation in 0..4u8 {
-                            let distances = filtered_vec
-                                .iter()
-                                .map(|contact| {
-                                    let cp1 = contact.p1;
-                                    let cp2 = contact.p2;
-                                    match orientation {
-                                        0 => length1.saturating_sub(cp1).saturating_add(cp2),
-                                        1 => length1
-                                            .saturating_sub(cp1)
-                                            .saturating_add(length2)
-                                            .saturating_sub(cp2),
-                                        2 => cp1.saturating_add(cp2),
-                                        _ => cp1.saturating_add(length2).saturating_sub(cp2),
-                                    }
-                                })
-                                .collect();
-                            let distances = shuffled_distances(distances, c1, c2, orientation);
-                            let distance_count = distances.len();
-                            let mut distances = Some(distances);
-                            let mut distance_offset = 0usize;
-                            for (copy_offset, &(copy1, copy2)) in copy_pairs.iter().enumerate() {
-                                let copy_count = quotient + usize::from(copy_offset < remainder);
-                                if copy_count == 0 {
-                                    continue;
-                                }
-                                let copy_start = distance_offset;
-                                let copy_end = copy_start + copy_count;
-                                distance_offset = copy_end;
-                                if let Some(batch) = clmb_batch.as_mut() {
-                                    let copy_distances = if copy_pairs.len() == 1 {
-                                        distances.take().unwrap()
+
+                        let mut i = 0;
+                        while i < shard_contacts.len() {
+                            let start_idx = i;
+                            let c1 = shard_contacts[start_idx].c1;
+                            let c2 = shard_contacts[start_idx].c2;
+
+                            while i < shard_contacts.len()
+                                && shard_contacts[i].c1 == c1
+                                && shard_contacts[i].c2 == c2
+                            {
+                                i += 1;
+                            }
+                            let group = &shard_contacts[start_idx..i];
+                            let length1 = contig_lengths[c1 as usize];
+                            let length2 = contig_lengths[c2 as usize];
+
+                            if output_split_contacts && group.len() >= min_contacts as usize {
+                                let half1 = (length1 / 2) as u32;
+                                let half2 = (length2 / 2) as u32;
+                                let mut counts3x3 = [0u32; 9];
+                                let mut overflow: Option<HashMap<(u8, u8), u32>> = None;
+                                for contact in group {
+                                    let split1 = (contact.p1 / half1) as u8;
+                                    let split2 = (contact.p2 / half2) as u8;
+                                    if split1 < 3 && split2 < 3 {
+                                        counts3x3[(split1 as usize) * 3 + (split2 as usize)] += 1;
                                     } else {
-                                        distances.as_ref().unwrap()[copy_start..copy_end].to_vec()
-                                    };
-                                    batch
-                                        .write_record(
-                                            encode_endpoint(copy1, ((orientation >> 1) & 1) as u8)
-                                                .unwrap(),
-                                            encode_endpoint(copy2, (orientation & 1) as u8)
-                                                .unwrap(),
-                                            copy_distances,
-                                        )
-                                        .unwrap();
-                                } else {
-                                    let copy_distances =
-                                        &distances.as_ref().unwrap()[copy_start..copy_end];
-                                    let output_buffer = output_buffer
-                                        .as_mut()
-                                        .expect("text CLM output buffer was not initialized");
-                                    let copy_name1 = &idx_contig_sizes.get(&copy1).unwrap().0;
-                                    let copy_name2 = &idx_contig_sizes.get(&copy2).unwrap().0;
-                                    let sign1 = if orientation & 2 == 0 { '+' } else { '-' };
-                                    let sign2 = if orientation & 1 == 0 { '+' } else { '-' };
-                                    write!(
-                                        output_buffer,
-                                        "{}{} {}{}\t{}\t",
-                                        copy_name1, sign1, copy_name2, sign2, copy_count
-                                    )
-                                    .unwrap();
-                                    for (distance_index, distance) in
-                                        copy_distances.iter().enumerate()
-                                    {
-                                        output_buffer.push_str(itoa_buf.format(*distance));
-                                        if distance_index + 1 < copy_distances.len() {
-                                            output_buffer.push(' ');
+                                        *overflow
+                                            .get_or_insert_with(HashMap::new)
+                                            .entry((split1, split2))
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+                                for s1 in 0..3u8 {
+                                    for s2 in 0..3u8 {
+                                        let count = counts3x3[(s1 as usize) * 3 + (s2 as usize)];
+                                        if count > 0 {
+                                            write_split_count(
+                                                &mut local_split_buf,
+                                                c1,
+                                                c2,
+                                                (s1, s2),
+                                                count,
+                                            )
+                                            .unwrap();
                                         }
                                     }
-                                    output_buffer.push('\n');
+                                }
+                                if let Some(ov) = overflow {
+                                    for (splits, count) in ov {
+                                        write_split_count(
+                                            &mut local_split_buf,
+                                            c1,
+                                            c2,
+                                            splits,
+                                            count,
+                                        )
+                                        .unwrap();
+                                    }
                                 }
                             }
-                            debug_assert_eq!(distance_offset, distance_count);
-                        }
-                        if let Some(output_buffer) = output_buffer {
-                            local_clm_buf.extend_from_slice(output_buffer.as_bytes());
-                        }
-                    }
 
-                    if !local_split_buf.is_empty() {
-                        let mut writer = split_writer.as_ref().unwrap().lock().unwrap();
-                        writer.write_all(&local_split_buf).unwrap();
-                    }
-                    if !local_clm_buf.is_empty() {
-                        let mut writer_lock = text_writer.as_ref().unwrap().lock().unwrap();
-                        writer_lock.write_all(&local_clm_buf).unwrap();
-                    }
-                },
-            );
+                            let active_group: &[Contact32] = if has_blacklist
+                                && (contig_has_blacklist[c1 as usize]
+                                    || contig_has_blacklist[c2 as usize])
+                            {
+                                filtered_buf.clear();
+                                let check1 = contig_has_blacklist[c1 as usize];
+                                let check2 = contig_has_blacklist[c2 as usize];
+                                for &contact in group {
+                                    if check1 && is_blacklisted(c1, fast_bin_div.div(contact.p1) as usize) {
+                                        continue;
+                                    }
+                                    if check2 && is_blacklisted(c2, fast_bin_div.div(contact.p2) as usize) {
+                                        continue;
+                                    }
+                                    filtered_buf.push(contact);
+                                }
+                                &filtered_buf
+                            } else {
+                                group
+                            };
+
+                            let count = active_group.len();
+                            if count < min_contacts as usize {
+                                continue;
+                            }
+
+                            let copy_pairs = expanded_copy_pairs(
+                                c1,
+                                c2,
+                                &copy_indices,
+                                0x434c_4d00_0000_0000,
+                            );
+                            let quotient = count / copy_pairs.len();
+                            let remainder = count % copy_pairs.len();
+                            let l1 = length1 as u32;
+                            let l2 = length2 as u32;
+                            let max_p_sum = active_group
+                                .iter()
+                                .map(|c| u64::from(c.p1).max(u64::from(c.p2)))
+                                .max()
+                                .unwrap_or(0);
+                            let fits_u32 =
+                                length1.saturating_add(length2).max(max_p_sum.saturating_mul(2))
+                                    <= u32::MAX as u64;
+
+                            for orientation in 0..4u8 {
+                                if fits_u32 {
+                                    distances_u32.clear();
+                                    distances_u32.reserve(count);
+                                    match orientation {
+                                        0 => {
+                                            for c in active_group {
+                                                distances_u32
+                                                    .push(l1.saturating_sub(c.p1).saturating_add(c.p2));
+                                            }
+                                        }
+                                        1 => {
+                                            for c in active_group {
+                                                distances_u32.push(
+                                                    l1.saturating_sub(c.p1)
+                                                        .saturating_add(l2)
+                                                        .saturating_sub(c.p2),
+                                                );
+                                            }
+                                        }
+                                        2 => {
+                                            for c in active_group {
+                                                distances_u32.push(c.p1.saturating_add(c.p2));
+                                            }
+                                        }
+                                        _ => {
+                                            for c in active_group {
+                                                distances_u32.push(
+                                                    c.p1.saturating_add(l2).saturating_sub(c.p2),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    shuffled_distances_in_place(
+                                        &mut distances_u32,
+                                        c1,
+                                        c2,
+                                        orientation,
+                                    );
+                                    let mut distance_offset = 0usize;
+                                    for (copy_offset, &(copy1, copy2)) in
+                                        copy_pairs.iter().enumerate()
+                                    {
+                                        let copy_count =
+                                            quotient + usize::from(copy_offset < remainder);
+                                        if copy_count == 0 {
+                                            continue;
+                                        }
+                                        let copy_end = distance_offset + copy_count;
+                                        let slice = &distances_u32[distance_offset..copy_end];
+                                        distance_offset = copy_end;
+                                        if let Some(batch) = clmb_batch.as_mut() {
+                                            batch
+                                                .write_record_u32(
+                                                    encode_endpoint(
+                                                        copy1,
+                                                        ((orientation >> 1) & 1) as u8,
+                                                    )
+                                                    .unwrap(),
+                                                    encode_endpoint(copy2, (orientation & 1) as u8)
+                                                        .unwrap(),
+                                                    slice,
+                                                )
+                                                .unwrap();
+                                        } else {
+                                            let sign1 = if orientation & 2 == 0 { b'+' } else { b'-' };
+                                            let sign2 = if orientation & 1 == 0 { b'+' } else { b'-' };
+                                            local_clm_buf
+                                                .extend_from_slice(sorted_names[copy1 as usize].as_bytes());
+                                            local_clm_buf.push(sign1);
+                                            local_clm_buf.push(b' ');
+                                            local_clm_buf
+                                                .extend_from_slice(sorted_names[copy2 as usize].as_bytes());
+                                            local_clm_buf.push(sign2);
+                                            local_clm_buf.push(b'\t');
+                                            local_clm_buf.extend_from_slice(
+                                                itoa_buf.format(copy_count).as_bytes(),
+                                            );
+                                            local_clm_buf.push(b'\t');
+                                            for (di, &dist) in slice.iter().enumerate() {
+                                                if di > 0 {
+                                                    local_clm_buf.push(b' ');
+                                                }
+                                                local_clm_buf.extend_from_slice(
+                                                    itoa_buf.format(dist).as_bytes(),
+                                                );
+                                            }
+                                            local_clm_buf.push(b'\n');
+                                        }
+                                    }
+                                    debug_assert_eq!(distance_offset, count);
+                                } else {
+                                    distances_u64.clear();
+                                    distances_u64.reserve(count);
+                                    for c in active_group {
+                                        let cp1 = u64::from(c.p1);
+                                        let cp2 = u64::from(c.p2);
+                                        let d = match orientation {
+                                            0 => length1.saturating_sub(cp1).saturating_add(cp2),
+                                            1 => length1
+                                                .saturating_sub(cp1)
+                                                .saturating_add(length2)
+                                                .saturating_sub(cp2),
+                                            2 => cp1.saturating_add(cp2),
+                                            _ => cp1.saturating_add(length2).saturating_sub(cp2),
+                                        };
+                                        distances_u64.push(d);
+                                    }
+                                    shuffled_distances_in_place(
+                                        &mut distances_u64,
+                                        c1,
+                                        c2,
+                                        orientation,
+                                    );
+                                    let mut distance_offset = 0usize;
+                                    for (copy_offset, &(copy1, copy2)) in
+                                        copy_pairs.iter().enumerate()
+                                    {
+                                        let copy_count =
+                                            quotient + usize::from(copy_offset < remainder);
+                                        if copy_count == 0 {
+                                            continue;
+                                        }
+                                        let copy_end = distance_offset + copy_count;
+                                        let slice = &distances_u64[distance_offset..copy_end];
+                                        distance_offset = copy_end;
+                                        if let Some(batch) = clmb_batch.as_mut() {
+                                            batch
+                                                .write_record_slice(
+                                                    encode_endpoint(
+                                                        copy1,
+                                                        ((orientation >> 1) & 1) as u8,
+                                                    )
+                                                    .unwrap(),
+                                                    encode_endpoint(copy2, (orientation & 1) as u8)
+                                                        .unwrap(),
+                                                    slice,
+                                                )
+                                                .unwrap();
+                                        } else {
+                                            let sign1 = if orientation & 2 == 0 { b'+' } else { b'-' };
+                                            let sign2 = if orientation & 1 == 0 { b'+' } else { b'-' };
+                                            local_clm_buf
+                                                .extend_from_slice(sorted_names[copy1 as usize].as_bytes());
+                                            local_clm_buf.push(sign1);
+                                            local_clm_buf.push(b' ');
+                                            local_clm_buf
+                                                .extend_from_slice(sorted_names[copy2 as usize].as_bytes());
+                                            local_clm_buf.push(sign2);
+                                            local_clm_buf.push(b'\t');
+                                            local_clm_buf.extend_from_slice(
+                                                itoa_buf.format(copy_count).as_bytes(),
+                                            );
+                                            local_clm_buf.push(b'\t');
+                                            for (di, &dist) in slice.iter().enumerate() {
+                                                if di > 0 {
+                                                    local_clm_buf.push(b' ');
+                                                }
+                                                local_clm_buf.extend_from_slice(
+                                                    itoa_buf.format(dist).as_bytes(),
+                                                );
+                                            }
+                                            local_clm_buf.push(b'\n');
+                                        }
+                                    }
+                                    debug_assert_eq!(distance_offset, count);
+                                }
+                            }
+                        }
+
+                        if !local_split_buf.is_empty() {
+                            let mut writer = split_writer.as_ref().unwrap().lock().unwrap();
+                            writer.write_all(&local_split_buf).unwrap();
+                        }
+                        if !local_clm_buf.is_empty() {
+                            let mut writer_lock = text_writer.as_ref().unwrap().lock().unwrap();
+                            writer_lock.write_all(&local_clm_buf).unwrap();
+                        }
+                    },
+                );
+            }
+            ClmShards::U64(shards_u64) => {
+                shards_u64.into_par_iter().for_each_init(
+                    || {
+                        clmb_writer
+                            .as_ref()
+                            .map(|writer| ClmbBatchWriter::new(writer, CLMB_DEFAULT_BLOCK_SIZE))
+                    },
+                    |clmb_batch, shard_contacts| {
+                        if shard_contacts.is_empty() {
+                            return;
+                        }
+
+                        let mut local_split_buf = Vec::with_capacity(256 * 1024);
+                        let mut local_clm_buf = Vec::with_capacity(1024 * 1024);
+                        let mut filtered_buf: Vec<Contact> = Vec::new();
+                        let mut distances_u64: Vec<u64> = Vec::new();
+                        let mut itoa_buf = itoa::Buffer::new();
+
+                        let mut i = 0;
+                        while i < shard_contacts.len() {
+                            let start_idx = i;
+                            let c1 = shard_contacts[start_idx].c1;
+                            let c2 = shard_contacts[start_idx].c2;
+
+                            while i < shard_contacts.len()
+                                && shard_contacts[i].c1 == c1
+                                && shard_contacts[i].c2 == c2
+                            {
+                                i += 1;
+                            }
+                            let group = &shard_contacts[start_idx..i];
+                            let length1 = contig_lengths[c1 as usize];
+                            let length2 = contig_lengths[c2 as usize];
+
+                            if output_split_contacts && group.len() >= min_contacts as usize {
+                                let half1 = length1 / 2;
+                                let half2 = length2 / 2;
+                                let mut counts3x3 = [0u32; 9];
+                                let mut overflow: Option<HashMap<(u8, u8), u32>> = None;
+                                for contact in group {
+                                    let split1 = (contact.p1 / half1) as u8;
+                                    let split2 = (contact.p2 / half2) as u8;
+                                    if split1 < 3 && split2 < 3 {
+                                        counts3x3[(split1 as usize) * 3 + (split2 as usize)] += 1;
+                                    } else {
+                                        *overflow
+                                            .get_or_insert_with(HashMap::new)
+                                            .entry((split1, split2))
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+                                for s1 in 0..3u8 {
+                                    for s2 in 0..3u8 {
+                                        let count = counts3x3[(s1 as usize) * 3 + (s2 as usize)];
+                                        if count > 0 {
+                                            write_split_count(
+                                                &mut local_split_buf,
+                                                c1,
+                                                c2,
+                                                (s1, s2),
+                                                count,
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                }
+                                if let Some(ov) = overflow {
+                                    for (splits, count) in ov {
+                                        write_split_count(
+                                            &mut local_split_buf,
+                                            c1,
+                                            c2,
+                                            splits,
+                                            count,
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                            }
+
+                            let active_group: &[Contact] = if has_blacklist
+                                && (contig_has_blacklist[c1 as usize]
+                                    || contig_has_blacklist[c2 as usize])
+                            {
+                                filtered_buf.clear();
+                                let check1 = contig_has_blacklist[c1 as usize];
+                                let check2 = contig_has_blacklist[c2 as usize];
+                                for &contact in group {
+                                    if check1 && is_blacklisted(c1, (contact.p1 / binsize) as usize) {
+                                        continue;
+                                    }
+                                    if check2 && is_blacklisted(c2, (contact.p2 / binsize) as usize) {
+                                        continue;
+                                    }
+                                    filtered_buf.push(contact);
+                                }
+                                &filtered_buf
+                            } else {
+                                group
+                            };
+
+                            let count = active_group.len();
+                            if count < min_contacts as usize {
+                                continue;
+                            }
+
+                            let copy_pairs = expanded_copy_pairs(
+                                c1,
+                                c2,
+                                &copy_indices,
+                                0x434c_4d00_0000_0000,
+                            );
+                            let quotient = count / copy_pairs.len();
+                            let remainder = count % copy_pairs.len();
+                            for orientation in 0..4u8 {
+                                distances_u64.clear();
+                                distances_u64.reserve(count);
+                                for c in active_group {
+                                    let d = match orientation {
+                                        0 => length1.saturating_sub(c.p1).saturating_add(c.p2),
+                                        1 => length1
+                                            .saturating_sub(c.p1)
+                                            .saturating_add(length2)
+                                            .saturating_sub(c.p2),
+                                        2 => c.p1.saturating_add(c.p2),
+                                        _ => c.p1.saturating_add(length2).saturating_sub(c.p2),
+                                    };
+                                    distances_u64.push(d);
+                                }
+                                shuffled_distances_in_place(
+                                    &mut distances_u64,
+                                    c1,
+                                    c2,
+                                    orientation,
+                                );
+                                let mut distance_offset = 0usize;
+                                for (copy_offset, &(copy1, copy2)) in
+                                    copy_pairs.iter().enumerate()
+                                {
+                                    let copy_count =
+                                        quotient + usize::from(copy_offset < remainder);
+                                    if copy_count == 0 {
+                                        continue;
+                                    }
+                                    let copy_end = distance_offset + copy_count;
+                                    let slice = &distances_u64[distance_offset..copy_end];
+                                    distance_offset = copy_end;
+                                    if let Some(batch) = clmb_batch.as_mut() {
+                                        batch
+                                            .write_record_slice(
+                                                encode_endpoint(
+                                                    copy1,
+                                                    ((orientation >> 1) & 1) as u8,
+                                                )
+                                                .unwrap(),
+                                                encode_endpoint(copy2, (orientation & 1) as u8)
+                                                    .unwrap(),
+                                                slice,
+                                            )
+                                            .unwrap();
+                                    } else {
+                                        let sign1 = if orientation & 2 == 0 { b'+' } else { b'-' };
+                                        let sign2 = if orientation & 1 == 0 { b'+' } else { b'-' };
+                                        local_clm_buf
+                                            .extend_from_slice(sorted_names[copy1 as usize].as_bytes());
+                                        local_clm_buf.push(sign1);
+                                        local_clm_buf.push(b' ');
+                                        local_clm_buf
+                                            .extend_from_slice(sorted_names[copy2 as usize].as_bytes());
+                                        local_clm_buf.push(sign2);
+                                        local_clm_buf.push(b'\t');
+                                        local_clm_buf.extend_from_slice(
+                                            itoa_buf.format(copy_count).as_bytes(),
+                                        );
+                                        local_clm_buf.push(b'\t');
+                                        for (di, &dist) in slice.iter().enumerate() {
+                                            if di > 0 {
+                                                local_clm_buf.push(b' ');
+                                            }
+                                            local_clm_buf.extend_from_slice(
+                                                itoa_buf.format(dist).as_bytes(),
+                                            );
+                                        }
+                                        local_clm_buf.push(b'\n');
+                                    }
+                                }
+                                debug_assert_eq!(distance_offset, count);
+                            }
+                        }
+
+                        if !local_split_buf.is_empty() {
+                            let mut writer = split_writer.as_ref().unwrap().lock().unwrap();
+                            writer.write_all(&local_split_buf).unwrap();
+                        }
+                        if !local_clm_buf.is_empty() {
+                            let mut writer_lock = text_writer.as_ref().unwrap().lock().unwrap();
+                            writer_lock.write_all(&local_clm_buf).unwrap();
+                        }
+                    },
+                );
+            }
         });
 
         if let Some(w) = split_writer {
@@ -2780,7 +3677,6 @@ impl PQS {
 
     pub fn to_depth(&self, binsize: u32, min_quality: u8, output: &String) {
         use hashbrown::HashMap;
-        polars::enable_string_cache();
 
         assert!(binsize > 0, "pairs2depth binsize must be greater than zero");
 
@@ -2804,183 +3700,279 @@ impl PQS {
         }
 
         let mut layouts = Vec::with_capacity(contigsizes.len());
-        let mut layout_by_name: HashMap<String, (usize, usize), BuildHasherDefault<XxHash64>> =
+        let mut layout_by_name: HashMap<String, (u32, u32), BuildHasherDefault<XxHash64>> =
             HashMap::default();
         let mut total_bins = 0usize;
         for (contig, &size) in &contigsizes {
             let num_bins = (size / binsize + 1) as usize;
-            layout_by_name.insert(contig.clone(), (total_bins, num_bins));
+            let offset_u32 = u32::try_from(total_bins)
+                .expect("pairs2depth bin array exceeds u32::MAX bins");
+            let num_bins_u32 = u32::try_from(num_bins)
+                .expect("pairs2depth contig bins exceed u32::MAX");
+            layout_by_name.insert(contig.clone(), (offset_u32, num_bins_u32));
             layouts.push((contig.clone(), size, total_bins, num_bins));
             total_bins = total_bins
                 .checked_add(num_bins)
                 .expect("pairs2depth bin array exceeds addressable memory");
         }
+        assert!(
+            u32::try_from(total_bins).is_ok(),
+            "pairs2depth total bins ({total_bins}) exceed u32::MAX"
+        );
 
-        let layout_by_name = Arc::new(layout_by_name);
-        let projected_columns = if min_mapq > 1 {
-            vec!["chrom1", "pos1", "chrom2", "pos2", "mapq"]
-        } else {
-            vec!["chrom1", "pos1", "chrom2", "pos2"]
-        }
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-
-        // Bound both the number of open Parquet frames and the number of full-sized
-        // depth accumulators. File-level parallelism can otherwise retain one frame
-        // per shard while Polars is decoding nested work in its own thread pool.
+        let fast_div = FastDivU32::new(binsize);
+        let need_mapq = min_mapq > 1;
         let worker_count = rayon::current_num_threads().min(files.len()).max(1);
-        let files_per_worker = files.len().div_ceil(worker_count).max(1);
-        let depth = files
-            .par_chunks(files_per_worker)
-            .map(|worker_files| -> anyResult<Vec<u32>> {
-                let mut local_depth = vec![0u32; total_bins];
-                for file in worker_files {
-                    let frame = ParquetReader::new(File::open(file)?)
-                        .with_columns(Some(projected_columns.clone()))
-                        .finish()
-                        .with_context(|| format!("failed to read pairs PQS shard {file:?}"))?;
-                    let chrom1 = frame.column("chrom1")?.categorical()?;
-                    let chrom2 = frame.column("chrom2")?.categorical()?;
-                    let pos1 = frame.column("pos1")?.u32()?;
-                    let pos2 = frame.column("pos2")?.u32()?;
-                    let mapq = if min_mapq > 1 {
-                        Some(frame.column("mapq")?.u8()?)
-                    } else {
-                        None
-                    };
+        let next_file = AtomicUsize::new(0);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
-                    let build_code_layout = |categorical: &CategoricalChunked| {
-                        let physical = categorical.physical();
-                        let rev_map = categorical.get_rev_map();
-                        let max_code = physical.max().unwrap_or(0) as usize;
-                        let mut code_layout = vec![None; max_code + 1];
-                        for code in 0..=max_code {
-                            let Some(name) = rev_map.get_optional(code as u32) else {
-                                continue;
-                            };
-                            code_layout[code] = layout_by_name.get(name).copied();
-                        }
-                        code_layout
-                    };
-                    let chrom1_layout = build_code_layout(chrom1);
-                    let chrom2_layout = build_code_layout(chrom2);
-                    let chrom1_codes = chrom1.physical();
-                    let chrom2_codes = chrom2.physical();
+        let worker_depths: Vec<Vec<u32>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local_depth = vec![0u32; total_bins];
+                        let mut chrom1_layout = Vec::<(u32, u32)>::new();
+                        let mut chrom2_layout = Vec::<(u32, u32)>::new();
 
-                    let mut add_endpoint =
-                        |code: u32, position: u32, code_layout: &[Option<(usize, usize)>]| {
-                            let Some((offset, num_bins)) =
-                                code_layout.get(code as usize).copied().flatten()
-                            else {
-                                return;
-                            };
-                            let bin = (position / binsize) as usize;
-                            if bin < num_bins {
-                                local_depth[offset + bin] =
-                                    local_depth[offset + bin].wrapping_add(1);
+                        loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                break;
                             }
-                        };
+                            let idx = next_file.fetch_add(1, Ordering::Relaxed);
+                            if idx >= files.len() {
+                                break;
+                            }
+                            let file = &files[idx];
+                            let step = for_each_pqs_row_group(
+                                file,
+                                &["chrom1", "pos1", "chrom2", "pos2"],
+                                need_mapq,
+                                |mut frame| -> anyResult<()> {
+                                    frame.align_chunks();
+                                    let chrom1 = frame.column("chrom1")?.categorical()?;
+                                    let chrom2 = frame.column("chrom2")?.categorical()?;
+                                    let pos1 = frame.column("pos1")?.u32()?;
+                                    let pos2 = frame.column("pos2")?.u32()?;
+                                    let mapq = if need_mapq {
+                                        Some(frame.column("mapq")?.u8()?)
+                                    } else {
+                                        None
+                                    };
 
-                    if let Some(mapq) = mapq {
-                        if chrom1_codes.null_count() == 0
-                            && chrom2_codes.null_count() == 0
-                            && pos1.null_count() == 0
-                            && pos2.null_count() == 0
-                            && mapq.null_count() == 0
-                        {
-                            chrom1_codes
-                                .into_no_null_iter()
-                                .zip(chrom2_codes.into_no_null_iter())
-                                .zip(pos1.into_no_null_iter())
-                                .zip(pos2.into_no_null_iter())
-                                .zip(mapq.into_no_null_iter())
-                                .for_each(|((((code1, code2), position1), position2), quality)| {
-                                    if quality >= min_quality {
-                                        add_endpoint(code1, position1, &chrom1_layout);
-                                        add_endpoint(code2, position2, &chrom2_layout);
+                                    let build_code_layout =
+                                        |categorical: &CategoricalChunked,
+                                         out: &mut Vec<(u32, u32)>| {
+                                            let physical = categorical.physical();
+                                            let rev_map = categorical.get_rev_map();
+                                            let max_code = physical.max().unwrap_or(0) as usize;
+                                            out.clear();
+                                            out.resize(max_code + 1, (0, 0));
+                                            for code in 0..=max_code {
+                                                let Some(name) =
+                                                    rev_map.get_optional(code as u32)
+                                                else {
+                                                    continue;
+                                                };
+                                                if let Some(&entry) = layout_by_name.get(name) {
+                                                    out[code] = entry;
+                                                }
+                                            }
+                                        };
+                                    build_code_layout(chrom1, &mut chrom1_layout);
+                                    build_code_layout(chrom2, &mut chrom2_layout);
+                                    let chrom1_codes = chrom1.physical();
+                                    let chrom2_codes = chrom2.physical();
+
+                                    let mut add_endpoint =
+                                        |code: u32, position: u32, code_layout: &[(u32, u32)]| {
+                                            let Some(&(offset, num_bins)) =
+                                                code_layout.get(code as usize)
+                                            else {
+                                                return;
+                                            };
+                                            if num_bins == 0 {
+                                                return;
+                                            }
+                                            let bin = fast_div.div(position);
+                                            if bin < num_bins {
+                                                let slot =
+                                                    &mut local_depth[offset as usize + bin as usize];
+                                                *slot = slot.wrapping_add(1);
+                                            }
+                                        };
+
+                                    if let Some(mapq) = mapq {
+                                        if chrom1_codes.null_count() == 0
+                                            && chrom2_codes.null_count() == 0
+                                            && pos1.null_count() == 0
+                                            && pos2.null_count() == 0
+                                            && mapq.null_count() == 0
+                                        {
+                                            for ((((c1, c2), p1), p2), mq) in chrom1_codes
+                                                .downcast_iter()
+                                                .zip(chrom2_codes.downcast_iter())
+                                                .zip(pos1.downcast_iter())
+                                                .zip(pos2.downcast_iter())
+                                                .zip(mapq.downcast_iter())
+                                            {
+                                                let c1s = c1.values().as_slice();
+                                                let c2s = c2.values().as_slice();
+                                                let p1s = p1.values().as_slice();
+                                                let p2s = p2.values().as_slice();
+                                                let mqs = mq.values().as_slice();
+                                                for i in 0..c1s.len() {
+                                                    if mqs[i] >= min_quality {
+                                                        add_endpoint(
+                                                            c1s[i],
+                                                            p1s[i],
+                                                            &chrom1_layout,
+                                                        );
+                                                        add_endpoint(
+                                                            c2s[i],
+                                                            p2s[i],
+                                                            &chrom2_layout,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            chrom1_codes
+                                                .into_iter()
+                                                .zip(chrom2_codes.into_iter())
+                                                .zip(pos1.into_iter())
+                                                .zip(pos2.into_iter())
+                                                .zip(mapq.into_iter())
+                                                .for_each(
+                                                    |((((code1, code2), position1), position2), quality)| {
+                                                        if quality.unwrap_or(0) < min_quality {
+                                                            return;
+                                                        }
+                                                        if let (Some(code), Some(position)) =
+                                                            (code1, position1)
+                                                        {
+                                                            add_endpoint(
+                                                                code,
+                                                                position,
+                                                                &chrom1_layout,
+                                                            );
+                                                        }
+                                                        if let (Some(code), Some(position)) =
+                                                            (code2, position2)
+                                                        {
+                                                            add_endpoint(
+                                                                code,
+                                                                position,
+                                                                &chrom2_layout,
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                        }
+                                    } else if chrom1_codes.null_count() == 0
+                                        && chrom2_codes.null_count() == 0
+                                        && pos1.null_count() == 0
+                                        && pos2.null_count() == 0
+                                    {
+                                        for (((c1, c2), p1), p2) in chrom1_codes
+                                            .downcast_iter()
+                                            .zip(chrom2_codes.downcast_iter())
+                                            .zip(pos1.downcast_iter())
+                                            .zip(pos2.downcast_iter())
+                                        {
+                                            let c1s = c1.values().as_slice();
+                                            let c2s = c2.values().as_slice();
+                                            let p1s = p1.values().as_slice();
+                                            let p2s = p2.values().as_slice();
+                                            for i in 0..c1s.len() {
+                                                add_endpoint(c1s[i], p1s[i], &chrom1_layout);
+                                                add_endpoint(c2s[i], p2s[i], &chrom2_layout);
+                                            }
+                                        }
+                                    } else {
+                                        chrom1_codes
+                                            .into_iter()
+                                            .zip(chrom2_codes.into_iter())
+                                            .zip(pos1.into_iter())
+                                            .zip(pos2.into_iter())
+                                            .for_each(
+                                                |(((code1, code2), position1), position2)| {
+                                                    if let (Some(code), Some(position)) =
+                                                        (code1, position1)
+                                                    {
+                                                        add_endpoint(
+                                                            code,
+                                                            position,
+                                                            &chrom1_layout,
+                                                        );
+                                                    }
+                                                    if let (Some(code), Some(position)) =
+                                                        (code2, position2)
+                                                    {
+                                                        add_endpoint(
+                                                            code,
+                                                            position,
+                                                            &chrom2_layout,
+                                                        );
+                                                    }
+                                                },
+                                            );
                                     }
-                                });
-                        } else {
-                            chrom1_codes
-                                .into_iter()
-                                .zip(chrom2_codes.into_iter())
-                                .zip(pos1.into_iter())
-                                .zip(pos2.into_iter())
-                                .zip(mapq.into_iter())
-                                .for_each(|((((code1, code2), position1), position2), quality)| {
-                                    if quality.unwrap_or(0) < min_quality {
-                                        return;
-                                    }
-                                    if let (Some(code), Some(position)) = (code1, position1) {
-                                        add_endpoint(code, position, &chrom1_layout);
-                                    }
-                                    if let (Some(code), Some(position)) = (code2, position2) {
-                                        add_endpoint(code, position, &chrom2_layout);
-                                    }
-                                });
+                                    Ok(())
+                                },
+                            )
+                            .with_context(|| format!("failed to read pairs PQS shard {file:?}"));
+
+                            if let Err(err) = step {
+                                aborted.store(true, Ordering::Relaxed);
+                                let mut guard = first_error.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                                break;
+                            }
                         }
-                    } else if chrom1_codes.null_count() == 0
-                        && chrom2_codes.null_count() == 0
-                        && pos1.null_count() == 0
-                        && pos2.null_count() == 0
-                    {
-                        chrom1_codes
-                            .into_no_null_iter()
-                            .zip(chrom2_codes.into_no_null_iter())
-                            .zip(pos1.into_no_null_iter())
-                            .zip(pos2.into_no_null_iter())
-                            .for_each(|(((code1, code2), position1), position2)| {
-                                add_endpoint(code1, position1, &chrom1_layout);
-                                add_endpoint(code2, position2, &chrom2_layout);
-                            });
-                    } else {
-                        chrom1_codes
-                            .into_iter()
-                            .zip(chrom2_codes.into_iter())
-                            .zip(pos1.into_iter())
-                            .zip(pos2.into_iter())
-                            .for_each(|(((code1, code2), position1), position2)| {
-                                if let (Some(code), Some(position)) = (code1, position1) {
-                                    add_endpoint(code, position, &chrom1_layout);
-                                }
-                                if let (Some(code), Some(position)) = (code2, position2) {
-                                    add_endpoint(code, position, &chrom2_layout);
-                                }
-                            });
-                    }
-                }
-                Ok(local_depth)
-            })
-            .try_reduce(
-                || vec![0u32; total_bins],
-                |mut left, right| {
-                    left.iter_mut()
-                        .zip(right)
-                        .for_each(|(left, right)| *left = left.wrapping_add(right));
-                    Ok(left)
-                },
-            )
-            .unwrap_or_else(|error| panic!("pairs2depth failed: {error:#}"));
+
+                        local_depth
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        if let Some(error) = first_error.into_inner().unwrap() {
+            panic!("pairs2depth failed: {error:#}");
+        }
+        let mut depth_iter = worker_depths.into_iter();
+        let mut depth = depth_iter
+            .next()
+            .unwrap_or_else(|| vec![0u32; total_bins]);
+        for part in depth_iter {
+            for (dst, src) in depth.iter_mut().zip(part) {
+                *dst = dst.wrapping_add(src);
+            }
+        }
 
         log::info!("Formatting the depth of each contig");
         let buffers = layouts
             .par_iter()
             .map(|(contig, size, offset, num_bins)| {
-                let mut buffer = Vec::with_capacity(*num_bins * 50);
+                let mut buffer = Vec::with_capacity(*num_bins * 32);
+                let mut itoa_buf = itoa::Buffer::new();
+                let size_usize = *size as usize;
                 for bin in 0..*num_bins {
-                    let count = depth[offset + bin];
+                    let count = depth[offset + bin] as usize;
                     let bin_start = bin * binsize as usize;
-                    let mut bin_end = bin_start + binsize as usize;
-
-                    if bin_end > (*size).try_into().unwrap() {
-                        bin_end = *size as usize;
-                    }
+                    let bin_end = (bin_start + binsize as usize).min(size_usize);
                     if bin_start == bin_end {
                         continue;
                     }
-                    buffer.extend_from_slice(
-                        format!("{}\t{}\t{}\t{}\n", contig, bin_start, bin_end, count).as_bytes(),
+                    append_depth_line(
+                        &mut buffer,
+                        &mut itoa_buf,
+                        contig,
+                        bin_start,
+                        bin_end,
+                        count,
                     );
                 }
                 buffer
@@ -2990,6 +3982,7 @@ impl PQS {
         for buffer in buffers {
             writer.write_all(&buffer).unwrap();
         }
+        writer.flush().unwrap();
 
         log::info!("Successful output depth file `{}`", output);
     }

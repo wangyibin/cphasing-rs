@@ -12,6 +12,7 @@ pub mod count_re;
 pub mod cutsite;
 pub mod fastx;
 pub mod gfa;
+pub mod inversion_prepare;
 pub mod topo_engine;
 pub mod kprune;
 pub mod methalign;

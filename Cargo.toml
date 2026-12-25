@@ -1,6 +1,6 @@
 [package]
 name = "cphasing"
-version = "0.3.20"
+version = "0.3.21"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "Library of C-Phasing, a polyploids phasing and scaffolding package"

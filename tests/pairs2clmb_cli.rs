@@ -547,3 +547,67 @@ r1\tA\t10\tB\t20\t+\t-\t60\n",
     assert_eq!(text.lines().count(), 4);
     assert!(!text.contains("_d2"));
 }
+
+#[test]
+fn pairs2clm_promotes_u64_coordinates_beyond_u32_even_with_small_contigsizes() {
+    let directory = tempfile::Builder::new()
+        .prefix("pairs2clm-u64-promote-")
+        .tempdir_in(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .unwrap();
+    let input = directory.path().join("promo.pairs.pqs");
+    let output = directory.path().join("promo.clmb");
+    fs::create_dir_all(input.join("q0")).unwrap();
+    fs::create_dir_all(input.join("q1")).unwrap();
+    fs::write(input.join("_contigsizes"), "A\t1000\nB\t1000\n").unwrap();
+    fs::write(input.join("_metadata_counts"), "q0_records\t2\nq1_records\t2\n").unwrap();
+
+    let categorical = |name: &str, values: &[&str]| {
+        Series::new(name.into(), values)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+    };
+    let mut f0 = DataFrame::new(vec![
+        categorical("chrom1", &["A"]).into(),
+        categorical("chrom2", &["B"]).into(),
+        Series::new("pos1".into(), [100u32]).into(),
+        Series::new("pos2".into(), [200u32]).into(),
+        Series::new("mapq".into(), [60u8]).into(),
+    ])
+    .unwrap();
+    let mut f1 = DataFrame::new(vec![
+        categorical("chrom1", &["A"]).into(),
+        categorical("chrom2", &["B"]).into(),
+        Series::new("pos1".into(), [5_000_000_100u64]).into(),
+        Series::new("pos2".into(), [5_000_000_200u64]).into(),
+        Series::new("mapq".into(), [60u8]).into(),
+    ])
+    .unwrap();
+    ParquetWriter::new(File::create(input.join("q0/0.parquet")).unwrap())
+        .finish(&mut f0)
+        .unwrap();
+    ParquetWriter::new(File::create(input.join("q1/0.parquet")).unwrap())
+        .finish(&mut f0)
+        .unwrap();
+    ParquetWriter::new(File::create(input.join("q0/1.parquet")).unwrap())
+        .finish(&mut f1)
+        .unwrap();
+    ParquetWriter::new(File::create(input.join("q1/1.parquet")).unwrap())
+        .finish(&mut f1)
+        .unwrap();
+
+    run_pairs2clm(&input, &output, false, 2);
+    let mut reader = ClmbReader::open(output).unwrap();
+    let mut maximum = 0u64;
+    let mut total_distances = 0usize;
+    while let Some(block) = reader.next_block().unwrap() {
+        for record in block {
+            total_distances += record.distances.len();
+            maximum = maximum.max(record.distances.into_iter().max().unwrap());
+        }
+    }
+    assert_eq!(total_distances, 8);
+    assert!(
+        maximum > 10_000_000_000u64,
+        "expected promoted u64 distance > 10B, got {maximum}"
+    );
+}

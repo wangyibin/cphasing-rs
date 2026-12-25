@@ -1342,3 +1342,645 @@ fn topo_engine_p1_scaffold_order_sweeps_lut_and_stage_c_exactness() {
     cphasing::topo_engine::scaffold_order::verify_p1_optimizations_exactness()
         .expect("P1 scaffold_order exactness check must pass");
 }
+
+#[test]
+fn topo_engine_pqs_fast_rg_u64_bounds_and_concat_grouper() {
+    use cphasing::topo_engine::pqs_fast::{ConcatU64Grouper, ShardFooter};
+    use polars::prelude::*;
+
+    let dir = test_tempdir();
+    let p_ok = dir.path().join("ok.parquet");
+    let mut df_ok = df!(
+        "u64_col" => &[1u64, 2, 2, 5, 5, 9],
+        "u32_col" => &[10u32, 20, 20, 30, 30, 40],
+        "i64_col" => &[0i64, 1, 1, 2, 2, 3],
+        "i32_col" => &[7i32, 8, 8, 9, 9, 10],
+        "neg_i64" => &[-5i64, -1, 0, 1, 2, 3],
+        "overlap_u64" => &[1u64, 10, 5, 12, 12, 20],
+    )
+    .unwrap();
+    ParquetWriter::new(fs::File::create(&p_ok).unwrap())
+        .with_row_group_size(Some(2))
+        .with_statistics(StatisticsOptions::full())
+        .finish(&mut df_ok)
+        .unwrap();
+
+    let footer = ShardFooter::open(&p_ok).unwrap();
+    assert_eq!(footer.num_row_groups(), 3);
+    assert_eq!(
+        footer.rgs_non_decreasing_u64(footer.find_rg_col_idx("u64_col").unwrap()),
+        Some(vec![(1, 2), (2, 5), (5, 9)])
+    );
+    assert_eq!(
+        footer.rgs_non_decreasing_u64(footer.find_rg_col_idx("u32_col").unwrap()),
+        Some(vec![(10, 20), (20, 30), (30, 40)])
+    );
+    assert_eq!(
+        footer.rgs_non_decreasing_u64(footer.find_rg_col_idx("i64_col").unwrap()),
+        Some(vec![(0, 1), (1, 2), (2, 3)])
+    );
+    assert_eq!(
+        footer.rgs_non_decreasing_u64(footer.find_rg_col_idx("i32_col").unwrap()),
+        Some(vec![(7, 8), (8, 9), (9, 10)])
+    );
+    assert_eq!(
+        footer.rgs_non_decreasing_u64(footer.find_rg_col_idx("neg_i64").unwrap()),
+        None
+    );
+    assert_eq!(
+        footer.rgs_non_decreasing_u64(footer.find_rg_col_idx("overlap_u64").unwrap()),
+        None
+    );
+
+    // Missing statistics (StatisticsOptions::empty()) & all-null RG conservatively return None
+    let p_nostat = dir.path().join("nostat.parquet");
+    let mut df_nostat = df!(
+        "u64_col" => &[1u64, 2, 3, 4],
+    )
+    .unwrap();
+    ParquetWriter::new(fs::File::create(&p_nostat).unwrap())
+        .with_row_group_size(Some(2))
+        .with_statistics(StatisticsOptions::empty())
+        .finish(&mut df_nostat)
+        .unwrap();
+    let f_nostat = ShardFooter::open(&p_nostat).unwrap();
+    let ns_idx = f_nostat.find_rg_col_idx("u64_col").unwrap();
+    assert_eq!(f_nostat.rg_u64_bounds(0, ns_idx), None);
+    assert_eq!(f_nostat.rgs_non_decreasing_u64(ns_idx), None);
+
+    let p_allnull = dir.path().join("allnull.parquet");
+    let mut df_allnull = df!(
+        "u64_col" => &[None::<u64>, None, Some(1), Some(2)],
+    )
+    .unwrap();
+    ParquetWriter::new(fs::File::create(&p_allnull).unwrap())
+        .with_row_group_size(Some(2))
+        .with_statistics(StatisticsOptions::full())
+        .finish(&mut df_allnull)
+        .unwrap();
+    let f_allnull = ShardFooter::open(&p_allnull).unwrap();
+    let an_idx = f_allnull.find_rg_col_idx("u64_col").unwrap();
+    assert_eq!(f_allnull.rg_u64_bounds(0, an_idx), None);
+    assert_eq!(f_allnull.rgs_non_decreasing_u64(an_idx), None);
+
+    // is_u64_col_non_decreasing with nulls at index 0 and middle
+    let ca_ok = UInt64Chunked::new("r".into(), &[None, Some(1), None, Some(2), Some(2)]);
+    assert!(cphasing::topo_engine::pqs_fast::is_u64_col_non_decreasing(
+        &ca_ok, None
+    ));
+    let ca_bad = UInt64Chunked::new("r".into(), &[Some(1), None, Some(0)]);
+    assert!(!cphasing::topo_engine::pqs_fast::is_u64_col_non_decreasing(
+        &ca_bad, None
+    ));
+
+    // Verify ConcatU64Grouper across monotonic RG, pruned RG, internally non-monotonic RG,
+    // and u64::MAX sentinel safety.
+    let mut g = ConcatU64Grouper::<u32>::new(Some(vec![
+        (1, 10),
+        (10, 10),
+        (10, 20),
+        (20, u64::MAX),
+    ]));
+    let mut flushed = hashbrown::HashMap::<u64, Vec<u32>>::new();
+    let mut record = |rid: u64, hits: &mut Vec<u32>| {
+        assert!(
+            !flushed.contains_key(&rid),
+            "read_idx {rid} flushed more than once"
+        );
+        flushed.insert(rid, std::mem::take(hits));
+    };
+    assert!(g.can_stream_rg(true));
+    g.push_stream(1, 101, &mut record);
+    g.push_stream(1, 102, &mut record);
+    g.push_stream(10, 201, &mut record);
+    // RG1 pruned
+    assert!(!g.can_stream_rg(false));
+    g.prepare_non_streaming_rg(2, &mut record);
+    g.push_non_streaming(10, 202);
+    g.push_non_streaming(15, 301);
+    g.push_non_streaming(12, 401);
+    g.push_non_streaming(20, 501);
+    g.finish_non_streaming_rg(2, &mut record);
+    assert!(g.can_stream_rg(true));
+    g.push_stream(20, 502, &mut record);
+    g.push_stream(u64::MAX, 901, &mut record);
+    g.push_stream(u64::MAX, 902, &mut record);
+    g.finish(&mut record);
+
+    assert_eq!(flushed.get(&1), Some(&vec![101, 102]));
+    assert_eq!(flushed.get(&10), Some(&vec![201, 202]));
+    assert_eq!(flushed.get(&12), Some(&vec![401]));
+    assert_eq!(flushed.get(&15), Some(&vec![301]));
+    assert_eq!(flushed.get(&20), Some(&vec![501, 502]));
+    assert_eq!(flushed.get(&u64::MAX), Some(&vec![901, 902]));
+}
+
+#[test]
+fn topo_engine_multi_rg_concat_and_pairs_pqs_fast_parity() {
+    use polars::prelude::*;
+
+    let dir = test_tempdir();
+
+    // Helper: write a concat parquet shard with specified row_group_size (None = 1 RG reference)
+    let write_concat_u64 = |pqs_root: &Path,
+                            rids: &[u64],
+                            chroms: &[&str],
+                            starts: &[u32],
+                            ends: &[u32],
+                            mqs: &[u8],
+                            rg_size: Option<usize>| {
+        for sub in ["q0", "q1"] {
+            let d = pqs_root.join(sub);
+            fs::create_dir_all(&d).unwrap();
+            let mut df = df!(
+                "read_idx" => rids,
+                "chrom" => Series::new("chrom".into(), chroms)
+                    .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+                    .unwrap(),
+                "start" => starts,
+                "end" => ends,
+                "mapping_quality" => mqs,
+            )
+            .unwrap();
+            let mut w = ParquetWriter::new(fs::File::create(d.join("0.parquet")).unwrap())
+                .with_statistics(StatisticsOptions::full());
+            if let Some(sz) = rg_size {
+                w = w.with_row_group_size(Some(sz));
+            }
+            w.finish(&mut df).unwrap();
+        }
+    };
+
+    let write_concat_str = |pqs_root: &Path,
+                            rids: &[&str],
+                            chroms: &[&str],
+                            starts: &[u32],
+                            ends: &[u32],
+                            mqs: &[u8],
+                            rg_size: Option<usize>| {
+        for sub in ["q0", "q1"] {
+            let d = pqs_root.join(sub);
+            fs::create_dir_all(&d).unwrap();
+            let mut df = df!(
+                "read_idx" => rids,
+                "chrom" => Series::new("chrom".into(), chroms)
+                    .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+                    .unwrap(),
+                "start" => starts,
+                "end" => ends,
+                "mapping_quality" => mqs,
+            )
+            .unwrap();
+            let mut w = ParquetWriter::new(fs::File::create(d.join("0.parquet")).unwrap())
+                .with_statistics(StatisticsOptions::full());
+            if let Some(sz) = rg_size {
+                w = w.with_row_group_size(Some(sz));
+            }
+            w.finish(&mut df).unwrap();
+        }
+    };
+
+    // Dataset 1: monotonic numeric read_idx with 4 RGs (rg_size=4):
+    // - RG0 (rows 0..4): read 1 (u0,u1,u2), read 2 starts on u0
+    // - RG1 (rows 4..8): read 2 continues on u1, read 3 starts on u0, read 3 on u2, read 4 starts on u1
+    // - RG2 (rows 8..12): ONLY non-target contig "zzz_skip" (read 4) -> footer-pruned!
+    // - RG3 (rows 12..16): read 4 finishes on u2 (spans pruned RG2!), read 5 (u0 q0 + u1 q1 + u2 q1)
+    let rids_mono: Vec<u64> = vec![1, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5];
+    let chroms_mono: Vec<&str> = vec![
+        "u0", "u1", "u2", "u0",
+        "u1", "u0", "u2", "u1",
+        "zzz_skip", "zzz_skip", "zzz_skip", "zzz_skip",
+        "u2", "u0", "u1", "u2",
+    ];
+    let starts_mono: Vec<u32> = vec![
+        1000, 90000, 5000, 88000,
+        2000, 3000, 91000, 4000,
+        1000, 2000, 3000, 4000,
+        85000, 6000, 7000, 8000,
+    ];
+    let ends_mono: Vec<u32> = starts_mono.iter().map(|&s| s + 500).collect();
+    let mqs_mono: Vec<u8> = vec![
+        60, 60, 60, 40,
+        40, 30, 30, 50,
+        60, 60, 60, 60,
+        50, 0, 50, 50,
+    ];
+
+    let c_mono_ref = dir.path().join("c_mono_ref.concat.pqs");
+    let c_mono_mrg = dir.path().join("c_mono_mrg.concat.pqs");
+    write_concat_u64(
+        &c_mono_ref,
+        &rids_mono,
+        &chroms_mono,
+        &starts_mono,
+        &ends_mono,
+        &mqs_mono,
+        None,
+    );
+    write_concat_u64(
+        &c_mono_mrg,
+        &rids_mono,
+        &chroms_mono,
+        &starts_mono,
+        &ends_mono,
+        &mqs_mono,
+        Some(4),
+    );
+    let footer_c = cphasing::topo_engine::pqs_fast::ShardFooter::open(
+        &c_mono_mrg.join("q0").join("0.parquet"),
+    )
+    .unwrap();
+    assert_eq!(footer_c.num_row_groups(), 4);
+
+    // Dataset 2: overlapping/out-of-order numeric read_idx across RGs (triggers fallback HashMap path)
+    let rids_ov: Vec<u64> = vec![10, 5, 10, 2, 5, 10, 2, 1];
+    let chroms_ov: Vec<&str> = vec!["u0", "u1", "u1", "u0", "u2", "u2", "u2", "zzz_skip"];
+    let starts_ov: Vec<u32> = vec![1000, 2000, 90000, 3000, 85000, 4000, 86000, 1000];
+    let ends_ov: Vec<u32> = starts_ov.iter().map(|&s| s + 500).collect();
+    let mqs_ov: Vec<u8> = vec![60, 60, 60, 40, 40, 0, 40, 60];
+    let c_ov_ref = dir.path().join("c_ov_ref.concat.pqs");
+    let c_ov_mrg = dir.path().join("c_ov_mrg.concat.pqs");
+    write_concat_u64(&c_ov_ref, &rids_ov, &chroms_ov, &starts_ov, &ends_ov, &mqs_ov, None);
+    write_concat_u64(&c_ov_mrg, &rids_ov, &chroms_ov, &starts_ov, &ends_ov, &mqs_ov, Some(3));
+
+    // Dataset 3: String read_idx across RGs
+    let rids_str: Vec<&str> = vec!["ra", "rb", "ra", "rc", "zzz", "zzz", "rb", "rc"];
+    let chroms_str: Vec<&str> = vec!["u0", "u1", "u1", "u0", "zzz_skip", "zzz_skip", "u2", "u2"];
+    let starts_str: Vec<u32> = vec![1000, 2000, 91000, 3000, 1000, 2000, 88000, 87000];
+    let ends_str: Vec<u32> = starts_str.iter().map(|&s| s + 500).collect();
+    let mqs_str: Vec<u8> = vec![60, 60, 60, 40, 60, 60, 40, 0];
+    let c_str_ref = dir.path().join("c_str_ref.concat.pqs");
+    let c_str_mrg = dir.path().join("c_str_mrg.concat.pqs");
+    write_concat_str(&c_str_ref, &rids_str, &chroms_str, &starts_str, &ends_str, &mqs_str, None);
+    write_concat_str(&c_str_mrg, &rids_str, &chroms_str, &starts_str, &ends_str, &mqs_str, Some(2));
+
+    // Dataset 4: multi-RG pairs.pqs (with and without read_idx) for evidence, gap-pairs, chimera-audit
+    let write_pairs = |pqs_root: &Path, include_rid: bool, rg_size: Option<usize>| {
+        let p_c1 = vec![
+            "zzz_skip", "zzz_skip", "zzz_skip", "u0",
+            "u0", "u1", "u2", "u0",
+            "u1", "u2", "u0", "u1",
+        ];
+        let p_p1: Vec<u32> = vec![
+            1000, 2000, 3000, 2000,
+            90000, 3000, 85000, 4000,
+            5000, 86000, 88000, 91000,
+        ];
+        let p_c2 = vec![
+            "zzz_skip", "zzz_skip", "zzz_skip", "u1",
+            "u2", "u2", "u0", "u1",
+            "u0", "u1", "u2", "u2",
+        ];
+        let p_p2: Vec<u32> = vec![
+            4000, 5000, 6000, 91000,
+            3000, 88000, 1500, 89000,
+            2500, 4500, 6500, 7500,
+        ];
+        let p_mq: Vec<u8> = vec![60, 60, 60, 50, 0, 40, 30, 60, 50, 40, 20, 10];
+        let p_rid: Vec<&str> = (0..p_c1.len())
+            .map(|i| match i % 4 {
+                0 => "r0",
+                1 => "r1",
+                2 => "r2",
+                _ => "r3",
+            })
+            .collect();
+        for sub in ["q0", "q1"] {
+            let d = pqs_root.join(sub);
+            fs::create_dir_all(&d).unwrap();
+            let mut cols: Vec<Column> = vec![
+                Series::new("chrom1".into(), &p_c1)
+                    .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+                    .unwrap()
+                    .into(),
+                Series::new("pos1".into(), &p_p1).into(),
+                Series::new("chrom2".into(), &p_c2)
+                    .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+                    .unwrap()
+                    .into(),
+                Series::new("pos2".into(), &p_p2).into(),
+                Series::new("mapq".into(), &p_mq).into(),
+            ];
+            if include_rid {
+                cols.insert(0, Series::new("read_idx".into(), &p_rid).into());
+            }
+            let mut df = DataFrame::new(cols).unwrap();
+            let mut w = ParquetWriter::new(fs::File::create(d.join("0.parquet")).unwrap())
+                .with_statistics(StatisticsOptions::full());
+            if let Some(sz) = rg_size {
+                w = w.with_row_group_size(Some(sz));
+            }
+            w.finish(&mut df).unwrap();
+        }
+    };
+    let p_ref = dir.path().join("p_ref.pairs.pqs");
+    let p_mrg = dir.path().join("p_mrg.pairs.pqs");
+    write_pairs(&p_ref, true, None);
+    write_pairs(&p_mrg, true, Some(3));
+    let p_norid_ref = dir.path().join("p_norid_ref.pairs.pqs");
+    let p_norid_mrg = dir.path().join("p_norid_mrg.pairs.pqs");
+    write_pairs(&p_norid_ref, false, None);
+    write_pairs(&p_norid_mrg, false, Some(3));
+
+    // Shared metadata files
+    let meta = dir.path().join("meta.tsv");
+    fs::write(
+        &meta,
+        "u0\t100000\t0\t100000\t1\t0\t-1\t0\n\
+         u1\t100000\t0\t100000\t1\t0\t-1\t100000\n\
+         u2\t100000\t0\t100000\t1\t0\t-1\t200000\n",
+    )
+    .unwrap();
+    let cs = dir.path().join("cs.tsv");
+    fs::write(&cs, "u0\t100000\nu1\t100000\nu2\t100000\n").unwrap();
+    let gap_pairs_list = dir.path().join("gap_pairs.tsv");
+    fs::write(&gap_pairs_list, "u0\tu1\nu1\tu2\nu0\tu2\n").unwrap();
+
+    // 1. evidence parity: pairs (with & without read_idx) + concat (mono, overlap, string)
+    let run_ev = |tag: &str, flag: &str, src: &Path| -> (String, String, String) {
+        let op = dir.path().join(format!("ev_{tag}_p.tsv"));
+        let oe = dir.path().join(format!("ev_{tag}_e.tsv"));
+        let oh = dir.path().join(format!("ev_{tag}_h.tsv"));
+        let out = cphasing_bin()
+            .args(["topo-engine", "evidence"])
+            .args(["--meta", meta.to_str().unwrap()])
+            .args([flag, src.to_str().unwrap()])
+            .args(["--min-mapq", "1"])
+            .args(["--out-pairs", op.to_str().unwrap()])
+            .args(["--out-exposure", oe.to_str().unwrap()])
+            .args(["--out-hyperedges", oh.to_str().unwrap()])
+            .args(["-t", "2"])
+            .output()
+            .expect("run evidence");
+        assert!(
+            out.status.success(),
+            "evidence {tag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut he_lines: Vec<String> = fs::read_to_string(&oh)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        if he_lines.len() > 1 {
+            he_lines[1..].sort();
+        }
+        (
+            fs::read_to_string(&op).unwrap(),
+            fs::read_to_string(&oe).unwrap(),
+            he_lines.join("\n"),
+        )
+    };
+    assert_eq!(run_ev("p_ref", "--pairs-pqs", &p_ref), run_ev("p_mrg", "--pairs-pqs", &p_mrg));
+    assert_eq!(
+        run_ev("pn_ref", "--pairs-pqs", &p_norid_ref),
+        run_ev("pn_mrg", "--pairs-pqs", &p_norid_mrg)
+    );
+    assert_eq!(
+        run_ev("cm_ref", "--concat-pqs", &c_mono_ref),
+        run_ev("cm_mrg", "--concat-pqs", &c_mono_mrg)
+    );
+    assert_eq!(
+        run_ev("co_ref", "--concat-pqs", &c_ov_ref),
+        run_ev("co_mrg", "--concat-pqs", &c_ov_mrg)
+    );
+    assert_eq!(
+        run_ev("cs_ref", "--concat-pqs", &c_str_ref),
+        run_ev("cs_mrg", "--concat-pqs", &c_str_mrg)
+    );
+
+    // 2. gap-pairs parity: pairs + concat (mono, overlap, string)
+    let run_gp = |tag: &str, flag: &str, src: &Path| -> String {
+        let out_p = dir.path().join(format!("gp_{tag}.tsv"));
+        let out = cphasing_bin()
+            .args(["topo-engine", "gap-pairs"])
+            .args([flag, src.to_str().unwrap()])
+            .args(["--pairs-list", gap_pairs_list.to_str().unwrap()])
+            .args(["--segments", cs.to_str().unwrap()])
+            .args(["--output", out_p.to_str().unwrap()])
+            .args(["-t", "2"])
+            .output()
+            .expect("run gap-pairs");
+        assert!(
+            out.status.success(),
+            "gap-pairs {tag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read_to_string(&out_p).unwrap()
+    };
+    assert_eq!(run_gp("p_ref", "--pairs-pqs", &p_ref), run_gp("p_mrg", "--pairs-pqs", &p_mrg));
+    assert_eq!(
+        run_gp("cm_ref", "--concat-pqs", &c_mono_ref),
+        run_gp("cm_mrg", "--concat-pqs", &c_mono_mrg)
+    );
+    assert_eq!(
+        run_gp("co_ref", "--concat-pqs", &c_ov_ref),
+        run_gp("co_mrg", "--concat-pqs", &c_ov_mrg)
+    );
+    assert_eq!(
+        run_gp("cs_ref", "--concat-pqs", &c_str_ref),
+        run_gp("cs_mrg", "--concat-pqs", &c_str_mrg)
+    );
+
+    // 3. global-matrix concat parity (full pairs+nodes AND counts-bin)
+    let run_gm_concat = |tag: &str, src: &Path| -> (String, String, Vec<u8>) {
+        let op = dir.path().join(format!("gm_{tag}_p.tsv"));
+        let on = dir.path().join(format!("gm_{tag}_n.tsv"));
+        let cb = dir.path().join(format!("gm_{tag}_c.bin"));
+        let out1 = cphasing_bin()
+            .args(["topo-engine", "global-matrix"])
+            .args(["--contigs", cs.to_str().unwrap()])
+            .args(["--concat-pqs", src.to_str().unwrap()])
+            .args(["--min-mapq", "1"])
+            .args(["--out-pairs", op.to_str().unwrap()])
+            .args(["--out-nodes", on.to_str().unwrap()])
+            .args(["-t", "2"])
+            .output()
+            .expect("run global-matrix concat full");
+        assert!(
+            out1.status.success(),
+            "gm full {tag} failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let out2 = cphasing_bin()
+            .args(["topo-engine", "global-matrix"])
+            .args(["--contigs", cs.to_str().unwrap()])
+            .args(["--concat-pqs", src.to_str().unwrap()])
+            .args(["--min-mapq", "1"])
+            .args(["--out-pairs", op.to_str().unwrap()])
+            .args(["--out-nodes", on.to_str().unwrap()])
+            .args(["--counts-bin", cb.to_str().unwrap()])
+            .args(["-t", "2"])
+            .output()
+            .expect("run global-matrix concat counts");
+        assert!(
+            out2.status.success(),
+            "gm counts {tag} failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        (
+            fs::read_to_string(&op).unwrap(),
+            fs::read_to_string(&on).unwrap(),
+            fs::read(&cb).unwrap(),
+        )
+    };
+    assert_eq!(run_gm_concat("cm_ref", &c_mono_ref), run_gm_concat("cm_mrg", &c_mono_mrg));
+    assert_eq!(run_gm_concat("co_ref", &c_ov_ref), run_gm_concat("co_mrg", &c_ov_mrg));
+    assert_eq!(run_gm_concat("cs_ref", &c_str_ref), run_gm_concat("cs_mrg", &c_str_mrg));
+
+    // 3b. global-matrix `!use_pos` concat path (emit_pairs=false when --pairs-pqs is also given)
+    let run_gm_both = |tag: &str, c_src: &Path| -> (String, String) {
+        let op = dir.path().join(format!("gmb_{tag}_p.tsv"));
+        let on = dir.path().join(format!("gmb_{tag}_n.tsv"));
+        let out = cphasing_bin()
+            .args(["topo-engine", "global-matrix"])
+            .args(["--contigs", cs.to_str().unwrap()])
+            .args(["--pairs-pqs", p_mrg.to_str().unwrap()])
+            .args(["--concat-pqs", c_src.to_str().unwrap()])
+            .args(["--min-mapq", "1"])
+            .args(["--out-pairs", op.to_str().unwrap()])
+            .args(["--out-nodes", on.to_str().unwrap()])
+            .args(["-t", "2"])
+            .output()
+            .expect("run global-matrix pairs+concat");
+        assert!(
+            out.status.success(),
+            "gm pairs+concat {tag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (fs::read_to_string(&op).unwrap(), fs::read_to_string(&on).unwrap())
+    };
+    assert_eq!(run_gm_both("cm_ref", &c_mono_ref), run_gm_both("cm_mrg", &c_mono_mrg));
+    assert_eq!(run_gm_both("co_ref", &c_ov_ref), run_gm_both("co_mrg", &c_ov_mrg));
+    assert_eq!(run_gm_both("cs_ref", &c_str_ref), run_gm_both("cs_mrg", &c_str_mrg));
+
+    // 3c. End-to-end hybrid non-monotonic RG inside globally non-overlapping RGs:
+    // RG0 [1,10] monotonic -> RG1 [10,20] internally non-monotonic (10,15,12,20) -> RG2 [20,30] monotonic
+    let rids_hyb: Vec<u64> = vec![1, 1, 10, 10, 10, 15, 12, 20, 20, 30, 30, 30];
+    let chroms_hyb: Vec<&str> = vec![
+        "u0", "u1", "u0", "u1",
+        "u2", "u0", "u1", "u0",
+        "u2", "u0", "u1", "u2",
+    ];
+    let starts_hyb: Vec<u32> = vec![
+        1000, 2000, 3000, 4000,
+        85000, 5000, 6000, 7000,
+        88000, 8000, 9000, 91000,
+    ];
+    let ends_hyb: Vec<u32> = starts_hyb.iter().map(|&s| s + 500).collect();
+    let mqs_hyb: Vec<u8> = vec![60; rids_hyb.len()];
+    let c_hyb_ref = dir.path().join("c_hyb_ref.concat.pqs");
+    let c_hyb_mrg = dir.path().join("c_hyb_mrg.concat.pqs");
+    write_concat_u64(&c_hyb_ref, &rids_hyb, &chroms_hyb, &starts_hyb, &ends_hyb, &mqs_hyb, None);
+    write_concat_u64(&c_hyb_mrg, &rids_hyb, &chroms_hyb, &starts_hyb, &ends_hyb, &mqs_hyb, Some(4));
+    assert_eq!(run_ev("ch_ref", "--concat-pqs", &c_hyb_ref), run_ev("ch_mrg", "--concat-pqs", &c_hyb_mrg));
+    assert_eq!(run_gp("ch_ref", "--concat-pqs", &c_hyb_ref), run_gp("ch_mrg", "--concat-pqs", &c_hyb_mrg));
+    assert_eq!(run_gm_concat("ch_ref", &c_hyb_ref), run_gm_concat("ch_mrg", &c_hyb_mrg));
+    assert_eq!(run_gm_both("ch_ref", &c_hyb_ref), run_gm_both("ch_mrg", &c_hyb_mrg));
+
+    // 4. profile3c concat parity (single channel & dual q1+q0 channel)
+    let segs_tsv = dir.path().join("p3c_segs.tsv");
+    let ctgs_tsv = dir.path().join("p3c_ctgs.tsv");
+    fs::write(
+        &segs_tsv,
+        "u0\t0\t0\t1\t100000\t0\t1\t100000\t1\t1\n\
+         u1\t0\t1\t1\t100000\t0\t1\t100000\t1\t1\n\
+         u2\t0\t2\t1\t100000\t0\t1\t100000\t1\t1\n",
+    )
+    .unwrap();
+    fs::write(&ctgs_tsv, "0\t0\t1\t100000\n0\t1\t2\t100000\n0\t2\t3\t100000\n").unwrap();
+    let run_p3c = |tag: &str, src: &Path, q0w: &str| -> Vec<u8> {
+        let out_p = dir.path().join(format!("p3c_{tag}.bin"));
+        let out = cphasing_bin()
+            .args(["topo-engine", "profile3c"])
+            .args(["--concat-pqs", src.to_str().unwrap()])
+            .args(["--segments", segs_tsv.to_str().unwrap()])
+            .args(["--contigs", ctgs_tsv.to_str().unwrap()])
+            .args(["--output", out_p.to_str().unwrap()])
+            .args(["--min-mapq", "1"])
+            .args(["--q0-weight", q0w])
+            .args(["-t", "2"])
+            .output()
+            .expect("run profile3c concat");
+        assert!(
+            out.status.success(),
+            "profile3c {tag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read(&out_p).unwrap()
+    };
+    assert_eq!(run_p3c("s_ref", &c_mono_ref, "0.0"), run_p3c("s_mrg", &c_mono_mrg, "0.0"));
+    assert_eq!(run_p3c("d_ref", &c_mono_ref, "0.25"), run_p3c("d_mrg", &c_mono_mrg, "0.25"));
+    assert_eq!(run_p3c("do_ref", &c_ov_ref, "0.25"), run_p3c("do_mrg", &c_ov_mrg, "0.25"));
+    assert_eq!(run_p3c("ds_ref", &c_str_ref, "0.25"), run_p3c("ds_mrg", &c_str_mrg, "0.25"));
+    assert_eq!(run_p3c("dh_ref", &c_hyb_ref, "0.25"), run_p3c("dh_mrg", &c_hyb_mrg, "0.25"));
+
+    // 4b. profile3c dual fallback when q0 concat shard lacks mapping_quality/mapq
+    let c_nomq = dir.path().join("c_nomq.concat.pqs");
+    fs::create_dir_all(c_nomq.join("q0")).unwrap();
+    fs::create_dir_all(c_nomq.join("q1")).unwrap();
+    let mut df_nomq = df!(
+        "read_idx" => &rids_mono,
+        "chrom" => Series::new("chrom".into(), &chroms_mono)
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap(),
+        "start" => &starts_mono,
+        "end" => &ends_mono,
+    )
+    .unwrap();
+    ParquetWriter::new(fs::File::create(c_nomq.join("q0").join("0.parquet")).unwrap())
+        .with_row_group_size(Some(4))
+        .with_statistics(StatisticsOptions::full())
+        .finish(&mut df_nomq)
+        .unwrap();
+    fs::copy(
+        c_mono_mrg.join("q1").join("0.parquet"),
+        c_nomq.join("q1").join("0.parquet"),
+    )
+    .unwrap();
+    assert_eq!(run_p3c("nomq_fb", &c_nomq, "0.25"), run_p3c("s_mrg2", &c_mono_mrg, "0.0"));
+
+    // 5. chimera-audit parity (pairs.pqs & concat.pqs)
+    let uniq_tsv = dir.path().join("chim_uniq.tsv");
+    let chim_ctgs = dir.path().join("chim_ctgs.tsv");
+    fs::write(
+        &uniq_tsv,
+        "0\tu0\t0\t0\t0\t0\t100000\t0\t100000\t1\n\
+         1\tu1\t0\t0\t0\t100000\t200000\t0\t100000\t1\n\
+         2\tu2\t1\t1\t0\t0\t100000\t0\t100000\t1\n",
+    )
+    .unwrap();
+    fs::write(&chim_ctgs, "0\t0\t0,0,0,100000;1,1,100000,200000\n").unwrap();
+    let run_chim = |tag: &str, flag: &str, src: &Path| -> String {
+        let out_p = dir.path().join(format!("chim_{tag}.tsv"));
+        let out = cphasing_bin()
+            .args(["topo-engine", "chimera-audit"])
+            .args([flag, src.to_str().unwrap()])
+            .args(["--uniq-segs", uniq_tsv.to_str().unwrap()])
+            .args(["--contigs", chim_ctgs.to_str().unwrap()])
+            .args(["--output", out_p.to_str().unwrap()])
+            .args(["--min-mapq", "1"])
+            .args(["-t", "2"])
+            .output()
+            .expect("run chimera-audit");
+        assert!(
+            out.status.success(),
+            "chimera-audit {tag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read_to_string(&out_p).unwrap()
+    };
+    assert_eq!(run_chim("p_ref", "--pairs-pqs", &p_ref), run_chim("p_mrg", "--pairs-pqs", &p_mrg));
+    assert_eq!(
+        run_chim("cm_ref", "--concat-pqs", &c_mono_ref),
+        run_chim("cm_mrg", "--concat-pqs", &c_mono_mrg)
+    );
+    assert_eq!(
+        run_chim("co_ref", "--concat-pqs", &c_ov_ref),
+        run_chim("co_mrg", "--concat-pqs", &c_ov_mrg)
+    );
+    assert_eq!(
+        run_chim("cs_ref", "--concat-pqs", &c_str_ref),
+        run_chim("cs_mrg", "--concat-pqs", &c_str_mrg)
+    );
+}

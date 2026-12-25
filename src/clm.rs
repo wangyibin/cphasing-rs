@@ -638,18 +638,26 @@ pub struct ClmbWriter {
 
 pub struct ClmbBatchWriter<'a> {
     writer: &'a Mutex<ClmbWriter>,
-    records: Vec<ClmbRecord>,
-    encoded_bytes: usize,
+    contig_count: u32,
+    raw_block: Vec<u8>,
+    block_records: u32,
+    block_distances: u32,
+    block_flags: u32,
     target_bytes: usize,
 }
 
 impl<'a> ClmbBatchWriter<'a> {
     pub fn new(writer: &'a Mutex<ClmbWriter>, target_bytes: usize) -> Self {
+        let contig_count = writer.lock().unwrap().contig_count;
+        let target_bytes = target_bytes.max(1);
         Self {
             writer,
-            records: Vec::new(),
-            encoded_bytes: 0,
-            target_bytes: target_bytes.max(1),
+            contig_count,
+            raw_block: Vec::with_capacity(target_bytes),
+            block_records: 0,
+            block_distances: 0,
+            block_flags: 0,
+            target_bytes,
         }
     }
 
@@ -659,41 +667,182 @@ impl<'a> ClmbBatchWriter<'a> {
         endpoint2: u32,
         distances: Vec<u64>,
     ) -> anyResult<()> {
-        let distance_width = if distances.iter().any(|&value| value > u32::MAX as u64) {
+        self.write_record_slice(endpoint1, endpoint2, &distances)
+    }
+
+    pub fn write_record_u32(
+        &mut self,
+        endpoint1: u32,
+        endpoint2: u32,
+        distances: &[u32],
+    ) -> anyResult<()> {
+        if endpoint1 >> 1 >= self.contig_count || endpoint2 >> 1 >= self.contig_count {
+            bail!("CLMB endpoint references a contig outside the dictionary");
+        }
+        let distance_count = u32::try_from(distances.len())
+            .context("one CLMB record contains more than u32::MAX distances")?;
+        if !self.raw_block.is_empty() && self.block_flags != 0 {
+            self.flush()?;
+        }
+        let record_size = 12usize
+            .checked_add(
+                distances
+                    .len()
+                    .checked_mul(4)
+                    .context("CLMB record is too large")?,
+            )
+            .context("CLMB record is too large")?;
+        if !self.raw_block.is_empty()
+            && self.raw_block.len().saturating_add(record_size) > self.target_bytes
+        {
+            self.flush()?;
+        }
+        let next_records = self
+            .block_records
+            .checked_add(1)
+            .context("too many records in one CLMB block")?;
+        let next_distances = self
+            .block_distances
+            .checked_add(distance_count)
+            .context("too many distances in one CLMB block")?;
+        self.block_flags = 0;
+        self.raw_block.reserve(record_size);
+        append_u32(&mut self.raw_block, endpoint1);
+        append_u32(&mut self.raw_block, endpoint2);
+        append_u32(&mut self.raw_block, distance_count);
+        #[cfg(target_endian = "little")]
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    distances.as_ptr().cast::<u8>(),
+                    distances.len() * std::mem::size_of::<u32>(),
+                )
+            };
+            self.raw_block.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &distance in distances {
+                append_u32(&mut self.raw_block, distance);
+            }
+        }
+        self.block_records = next_records;
+        self.block_distances = next_distances;
+        if self.raw_block.len() >= self.target_bytes {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn write_record_slice(
+        &mut self,
+        endpoint1: u32,
+        endpoint2: u32,
+        distances: &[u64],
+    ) -> anyResult<()> {
+        if endpoint1 >> 1 >= self.contig_count || endpoint2 >> 1 >= self.contig_count {
+            bail!("CLMB endpoint references a contig outside the dictionary");
+        }
+        let distance_count = u32::try_from(distances.len())
+            .context("one CLMB record contains more than u32::MAX distances")?;
+        let block_flags = if distances.iter().any(|&value| value > u32::MAX as u64) {
+            CLMB_BLOCK_FLAG_U64_DISTANCES
+        } else {
+            0
+        };
+        if !self.raw_block.is_empty() && self.block_flags != block_flags {
+            self.flush()?;
+        }
+        let distance_width = if block_flags == CLMB_BLOCK_FLAG_U64_DISTANCES {
             8
         } else {
             4
         };
-        self.encoded_bytes = self
-            .encoded_bytes
-            .saturating_add(12usize.saturating_add(distances.len().saturating_mul(distance_width)));
-        self.records.push(ClmbRecord {
-            endpoint1,
-            endpoint2,
-            distances,
-        });
-        if self.encoded_bytes >= self.target_bytes {
+        let record_size = 12usize
+            .checked_add(
+                distances
+                    .len()
+                    .checked_mul(distance_width)
+                    .context("CLMB record is too large")?,
+            )
+            .context("CLMB record is too large")?;
+        if !self.raw_block.is_empty()
+            && self.raw_block.len().saturating_add(record_size) > self.target_bytes
+        {
+            self.flush()?;
+        }
+        let next_records = self
+            .block_records
+            .checked_add(1)
+            .context("too many records in one CLMB block")?;
+        let next_distances = self
+            .block_distances
+            .checked_add(distance_count)
+            .context("too many distances in one CLMB block")?;
+        self.block_flags = block_flags;
+        self.raw_block.reserve(record_size);
+        append_u32(&mut self.raw_block, endpoint1);
+        append_u32(&mut self.raw_block, endpoint2);
+        append_u32(&mut self.raw_block, distance_count);
+        if block_flags == CLMB_BLOCK_FLAG_U64_DISTANCES {
+            #[cfg(target_endian = "little")]
+            {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        distances.as_ptr().cast::<u8>(),
+                        distances.len() * std::mem::size_of::<u64>(),
+                    )
+                };
+                self.raw_block.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &distance in distances {
+                    append_u64(&mut self.raw_block, distance);
+                }
+            }
+        } else {
+            for &distance in distances {
+                append_u32(&mut self.raw_block, distance as u32);
+            }
+        }
+        self.block_records = next_records;
+        self.block_distances = next_distances;
+        if self.raw_block.len() >= self.target_bytes {
             self.flush()?;
         }
         Ok(())
     }
 
     pub fn flush(&mut self) -> anyResult<()> {
-        if self.records.is_empty() {
+        self.flush_inner(true)
+    }
+
+    fn flush_inner(&mut self, reallocate: bool) -> anyResult<()> {
+        if self.block_records == 0 {
             return Ok(());
         }
+        let next_buf = if reallocate {
+            Vec::with_capacity(self.target_bytes)
+        } else {
+            Vec::new()
+        };
+        let raw = std::mem::replace(&mut self.raw_block, next_buf);
+        let record_count = self.block_records;
+        let distance_count = self.block_distances;
+        let flags = self.block_flags;
+        self.block_records = 0;
+        self.block_distances = 0;
+        self.block_flags = 0;
         let mut writer = self.writer.lock().unwrap();
-        for record in self.records.drain(..) {
-            writer.write_record(record.endpoint1, record.endpoint2, &record.distances)?;
-        }
-        self.encoded_bytes = 0;
-        Ok(())
+        writer.submit_encoded_block(raw, record_count, distance_count, flags)
     }
 }
 
 impl Drop for ClmbBatchWriter<'_> {
     fn drop(&mut self) {
-        self.flush().expect("failed to flush CLMB record batch");
+        self.flush_inner(false)
+            .expect("failed to flush CLMB record batch");
     }
 }
 
@@ -947,32 +1096,67 @@ impl ClmbWriter {
         Ok(())
     }
 
+    pub fn submit_encoded_block(
+        &mut self,
+        raw: Vec<u8>,
+        record_count: u32,
+        distance_count: u32,
+        flags: u32,
+    ) -> anyResult<()> {
+        if record_count == 0 {
+            return Ok(());
+        }
+        self.flush_block()?;
+        self.observed_records = self
+            .observed_records
+            .checked_add(u64::from(record_count))
+            .context("too many records in CLMB output")?;
+        self.observed_distances = self
+            .observed_distances
+            .checked_add(u64::from(distance_count))
+            .context("too many distances in CLMB output")?;
+        self.submit_raw_block(raw, record_count, distance_count, flags)
+    }
+
     fn flush_block(&mut self) -> anyResult<()> {
         if self.block_records == 0 {
             return Ok(());
-        }
-        while self.submitted_blocks - self.written_blocks >= self.max_in_flight {
-            self.receive_compressed_block(true)?;
         }
         let raw = std::mem::replace(
             &mut self.raw_block,
             Vec::with_capacity(self.target_block_size),
         );
+        let record_count = self.block_records;
+        let distance_count = self.block_distances;
+        let flags = self.block_flags;
+        self.block_records = 0;
+        self.block_distances = 0;
+        self.block_flags = 0;
+        self.submit_raw_block(raw, record_count, distance_count, flags)
+    }
+
+    fn submit_raw_block(
+        &mut self,
+        raw: Vec<u8>,
+        record_count: u32,
+        distance_count: u32,
+        flags: u32,
+    ) -> anyResult<()> {
+        while self.submitted_blocks - self.written_blocks >= self.max_in_flight {
+            self.receive_compressed_block(true)?;
+        }
         let job = PendingClmbBlock {
             id: self.submitted_blocks,
             raw,
-            record_count: self.block_records,
-            distance_count: self.block_distances,
-            flags: self.block_flags,
+            record_count,
+            distance_count,
+            flags,
         };
         self.submitted_blocks += 1;
         if self.compression_workers.is_empty() {
             let block =
                 compress_clmb_block(job, self.compression_level).map_err(anyhow::Error::msg)?;
             self.accept_compressed_block(block)?;
-            self.block_records = 0;
-            self.block_distances = 0;
-            self.block_flags = 0;
             return Ok(());
         }
         self.compression_jobs
@@ -980,9 +1164,6 @@ impl ClmbWriter {
             .context("CLMB compression workers already stopped")?
             .send(job)
             .map_err(|_| anyhow::anyhow!("CLMB compression workers stopped unexpectedly"))?;
-        self.block_records = 0;
-        self.block_distances = 0;
-        self.block_flags = 0;
         while self.receive_compressed_block(false)? {}
         Ok(())
     }

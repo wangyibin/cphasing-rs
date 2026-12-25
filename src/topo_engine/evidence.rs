@@ -1,3 +1,7 @@
+use super::pqs_fast::{
+    ConcatU64Grouper, ShardFooter, is_numeric_ridx_arrow_dtype, is_u64_col_non_decreasing,
+    range_has_any,
+};
 use anyhow::{Context, Result, bail};
 use flate2::read::MultiGzDecoder;
 use hashbrown::{Equivalent, HashMap, HashSet};
@@ -5,20 +9,12 @@ use polars::prelude::*;
 use rayon::prelude::*;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use twox_hash::XxHash64;
 use walkdir::WalkDir;
-
-fn open_parquet_mmap(path: &Path) -> Result<memmap2::Mmap> {
-    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mmap = unsafe { memmap2::Mmap::map(&f) }
-        .with_context(|| format!("cannot mmap {}", path.display()))?;
-    drop(f);
-    Ok(mmap)
-}
 
 fn run_shards_scoped_fold<T, I, F, M>(
     shards: &[PathBuf],
@@ -116,6 +112,7 @@ struct NodeMeta {
 struct NodeTable {
     ids: HashMap<String, u32>,
     nodes: Vec<NodeMeta>,
+    sorted_cn1_names: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -331,7 +328,18 @@ fn load_meta(path: &Path) -> Result<NodeTable> {
         ids.insert(name, id);
         nodes.push(meta);
     }
-    Ok(NodeTable { ids, nodes })
+    let mut sorted_cn1_names: Vec<String> = nodes
+        .iter()
+        .filter(|m| m.cn == 1)
+        .map(|m| m.name.clone())
+        .collect();
+    sorted_cn1_names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sorted_cn1_names.dedup();
+    Ok(NodeTable {
+        ids,
+        nodes,
+        sorted_cn1_names,
+    })
 }
 
 #[inline]
@@ -365,7 +373,7 @@ enum ChromNodeLut<'a> {
 }
 
 impl<'a> ChromNodeLut<'a> {
-    fn from_column(col: &'a Column, table: &'a NodeTable, cn1_only: bool) -> Result<Self> {
+    fn from_column(col: &'a Column, table: &'a NodeTable, cn1_only: bool) -> Result<(Self, bool)> {
         match col.dtype() {
             DataType::Categorical(_, _) => {
                 let ca = col.categorical()?;
@@ -381,26 +389,31 @@ impl<'a> ChromNodeLut<'a> {
                 };
                 let max_code = entries.iter().map(|&(c, _)| c as usize).max().unwrap_or(0);
                 let mut lut = vec![u32::MAX; max_code + 1];
+                let mut any = false;
                 for (code, s) in entries {
                     if let Some(&id) = table.ids.get(s) {
                         if !cn1_only || table.nodes[id as usize].cn == 1 {
                             lut[code as usize] = id;
+                            any = true;
                         }
                     }
                 }
                 let phys = ca.physical();
                 if phys.null_count() == 0 {
                     if let Ok(slice) = phys.cont_slice() {
-                        return Ok(Self::CatSlice { slice, lut });
+                        return Ok((Self::CatSlice { slice, lut }, any));
                     }
                 }
-                Ok(Self::Cat { phys, lut })
+                Ok((Self::Cat { phys, lut }, any))
             }
-            _ => Ok(Self::Str {
-                ca: col.str()?,
-                table,
-                cn1_only,
-            }),
+            _ => Ok((
+                Self::Str {
+                    ca: col.str()?,
+                    table,
+                    cn1_only,
+                },
+                true,
+            )),
         }
     }
 
@@ -637,140 +650,189 @@ fn process_pairs_shard_into(
     end_window: u64,
     decay_scale: f64,
 ) -> Result<()> {
-    let mmap = open_parquet_mmap(path)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    let has_read_idx = schema.contains("read_idx");
-    let has_mapq = schema.contains("mapq");
-
-    let mut cols = vec![
-        "chrom1".to_string(),
-        "pos1".to_string(),
-        "chrom2".to_string(),
-        "pos2".to_string(),
-    ];
-    if has_read_idx {
-        cols.push("read_idx".to_string());
-    }
-    if has_mapq {
-        cols.push("mapq".to_string());
-    }
-
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
+    if table.sorted_cn1_names.is_empty() {
         return Ok(());
     }
+    let footer = ShardFooter::open(path)?;
+    let has_read_idx = footer.schema.contains("read_idx");
+    let has_mapq = footer.schema.contains("mapq");
+    let c1_col = footer.find_rg_col_idx("chrom1");
+    let c2_col = footer.find_rg_col_idx("chrom2");
 
-    let ridx_is_u64 = has_read_idx
-        && matches!(
-            df.column("read_idx")?.dtype(),
-            DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
-        );
-
-    let pos1_raw = df.column("pos1")?;
-    let pos1_cast = if !matches!(pos1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(pos1_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let pos2_raw = df.column("pos2")?;
-    let pos2_cast = if !matches!(pos2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(pos2_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-
-    let c1 = ChromNodeLut::from_column(df.column("chrom1")?, table, true)?;
-    let c2 = ChromNodeLut::from_column(df.column("chrom2")?, table, true)?;
-    let p1 = PosSlice::from_column(pos1_cast.as_ref().unwrap_or(pos1_raw))?;
-    let p2 = PosSlice::from_column(pos2_cast.as_ref().unwrap_or(pos2_raw))?;
-
-    let ridx_cast = if has_read_idx {
-        let rc = df.column("read_idx")?;
-        if ridx_is_u64 && !matches!(rc.dtype(), DataType::UInt64) {
-            Some(rc.cast(&DataType::UInt64)?)
-        } else if !ridx_is_u64 && !matches!(rc.dtype(), DataType::String) {
-            Some(rc.cast(&DataType::String)?)
-        } else {
-            None
+    let mut rg_row_offset = 0usize;
+    for rg_idx in 0..footer.num_row_groups() {
+        let rg_rows = footer.rg_num_rows(rg_idx);
+        let row_base = rg_row_offset;
+        rg_row_offset += rg_rows;
+        if rg_rows == 0 {
+            continue;
         }
-    } else {
-        None
-    };
-    let ridx_u64 = if has_read_idx && ridx_is_u64 {
-        let rc = ridx_cast.as_ref().unwrap_or_else(|| df.column("read_idx").unwrap());
-        let ca = rc.u64()?;
-        Some(ca)
-    } else {
-        None
-    };
-    let ridx_u64_sl = ridx_u64.and_then(|ca| {
-        if ca.null_count() == 0 {
-            ca.cont_slice().ok()
-        } else {
-            None
-        }
-    });
-    let ridx_str = if has_read_idx && !ridx_is_u64 {
-        let rc = ridx_cast.as_ref().unwrap_or_else(|| df.column("read_idx").unwrap());
-        Some(rc.str()?)
-    } else {
-        None
-    };
-
-    let mq_cast = if has_mapq {
-        let mc = df.column("mapq")?;
-        if !matches!(mc.dtype(), DataType::UInt8) {
-            Some(mc.cast(&DataType::UInt8)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mq = if has_mapq {
-        Some(U8Slice::from_column(mq_cast.as_ref().unwrap_or_else(|| df.column("mapq").unwrap()))?)
-    } else {
-        None
-    };
-
-    for i in 0..nrows {
-        if let Some(ref m) = mq {
-            if m.get(i) < min_mapq {
+        if let Some((lo1, hi1)) = c1_col.and_then(|c| footer.rg_str_bounds(rg_idx, c)) {
+            if !range_has_any(&table.sorted_cn1_names, lo1, hi1) {
                 continue;
             }
         }
-        let u = c1.get_node(i);
-        if u == u32::MAX {
+        if let Some((lo2, hi2)) = c2_col.and_then(|c| footer.rg_str_bounds(rg_idx, c)) {
+            if !range_has_any(&table.sorted_cn1_names, lo2, hi2) {
+                continue;
+            }
+        }
+
+        // Stage 1: read only (chrom1, chrom2) for this single row group (zero rechunking)
+        let df_c = footer.read_single_rg(
+            path,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df_c.height();
+        if nrows == 0 {
             continue;
         }
-        let v = c2.get_node(i);
-        if v == u32::MAX {
+        let (c1, any1) = ChromNodeLut::from_column(df_c.column("chrom1")?, table, true)?;
+        if !any1 {
             continue;
         }
-        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-            continue;
-        };
-        let n1 = &table.nodes[u as usize];
-        let n2 = &table.nodes[v as usize];
-        if !in_unique_core(n1, pos1) || !in_unique_core(n2, pos2) {
+        let (c2, any2) = ChromNodeLut::from_column(df_c.column("chrom2")?, table, true)?;
+        if !any2 {
             continue;
         }
-        let is_held = if let Some(sl) = ridx_u64_sl {
-            hash_is_held_u64(sl[i])
-        } else if let Some(ru) = ridx_u64 {
-            ru.get(i).map(hash_is_held_u64).unwrap_or((i & 1) == 1)
-        } else if let Some(rs) = ridx_str {
-            rs.get(i).map(hash_is_held).unwrap_or((i & 1) == 1)
+
+        // Stage 2: decompress positions, optional read_idx, and optional mapq only for surviving RGs
+        let mut cols2 = vec!["pos1".to_string(), "pos2".to_string()];
+        if has_read_idx {
+            cols2.push("read_idx".to_string());
+        }
+        if has_mapq {
+            cols2.push("mapq".to_string());
+        }
+        let df = footer.read_single_rg(path, rg_idx, cols2)?;
+        if df.height() != nrows {
+            continue;
+        }
+
+        let ridx_is_u64 = has_read_idx
+            && matches!(
+                df.column("read_idx")?.dtype(),
+                DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
+            );
+
+        let pos1_raw = df.column("pos1")?;
+        let pos1_cast = if !matches!(pos1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(pos1_raw.cast(&DataType::UInt64)?)
         } else {
-            (i & 1) == 1
+            None
         };
-        record_pair(acc, table, u, pos1, v, pos2, is_held, end_window, decay_scale);
+        let pos2_raw = df.column("pos2")?;
+        let pos2_cast = if !matches!(pos2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(pos2_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+
+        let p1 = PosSlice::from_column(pos1_cast.as_ref().unwrap_or(pos1_raw))?;
+        let p2 = PosSlice::from_column(pos2_cast.as_ref().unwrap_or(pos2_raw))?;
+
+        let ridx_cast = if has_read_idx {
+            let rc = df.column("read_idx")?;
+            if ridx_is_u64 && !matches!(rc.dtype(), DataType::UInt64) {
+                Some(rc.cast(&DataType::UInt64)?)
+            } else if !ridx_is_u64 && !matches!(rc.dtype(), DataType::String) {
+                Some(rc.cast(&DataType::String)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ridx_u64 = if has_read_idx && ridx_is_u64 {
+            let rc = ridx_cast
+                .as_ref()
+                .unwrap_or_else(|| df.column("read_idx").unwrap());
+            let ca = rc.u64()?;
+            Some(ca)
+        } else {
+            None
+        };
+        let ridx_u64_sl = ridx_u64.and_then(|ca| {
+            if ca.null_count() == 0 {
+                ca.cont_slice().ok()
+            } else {
+                None
+            }
+        });
+        let ridx_str = if has_read_idx && !ridx_is_u64 {
+            let rc = ridx_cast
+                .as_ref()
+                .unwrap_or_else(|| df.column("read_idx").unwrap());
+            Some(rc.str()?)
+        } else {
+            None
+        };
+
+        let mq_cast = if has_mapq {
+            let mc = df.column("mapq")?;
+            if !matches!(mc.dtype(), DataType::UInt8) {
+                Some(mc.cast(&DataType::UInt8)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mq = if has_mapq {
+            Some(U8Slice::from_column(
+                mq_cast.as_ref().unwrap_or_else(|| df.column("mapq").unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        for i in 0..nrows {
+            if let Some(ref m) = mq {
+                if m.get(i) < min_mapq {
+                    continue;
+                }
+            }
+            let u = c1.get_node(i);
+            if u == u32::MAX {
+                continue;
+            }
+            let v = c2.get_node(i);
+            if v == u32::MAX {
+                continue;
+            }
+            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                continue;
+            };
+            let n1 = &table.nodes[u as usize];
+            let n2 = &table.nodes[v as usize];
+            if !in_unique_core(n1, pos1) || !in_unique_core(n2, pos2) {
+                continue;
+            }
+            let global_i = row_base + i;
+            let is_held = if let Some(sl) = ridx_u64_sl {
+                hash_is_held_u64(sl[i])
+            } else if let Some(ru) = ridx_u64 {
+                ru.get(i)
+                    .map(hash_is_held_u64)
+                    .unwrap_or((global_i & 1) == 1)
+            } else if let Some(rs) = ridx_str {
+                rs.get(i).map(hash_is_held).unwrap_or((global_i & 1) == 1)
+            } else {
+                (global_i & 1) == 1
+            };
+            record_pair(
+                acc,
+                table,
+                u,
+                pos1,
+                v,
+                pos2,
+                is_held,
+                end_window,
+                decay_scale,
+            );
+        }
     }
     Ok(())
 }
@@ -954,23 +1016,9 @@ fn flush_concat_read_with_pos(
     flush_concat_read_flag(acc, table, is_held, uniq_buf, max_order, keep_hyperedges);
 }
 
-#[inline]
-fn is_ridx_slice_grouped(ridx: &[u64]) -> bool {
-    let mut seen = HashSet::with_capacity(ridx.len() / 3 + 16);
-    let mut prev = u64::MAX;
-    for (idx, &rv) in ridx.iter().enumerate() {
-        if idx == 0 || rv != prev {
-            if !seen.insert(rv) {
-                return false;
-            }
-            prev = rv;
-        }
-    }
-    true
-}
-
 fn process_concat_shard_into(
     acc: &mut ShardAcc,
+    u64_grouper: &mut ConcatU64Grouper<(u32, u64)>,
     path: &Path,
     table: &NodeTable,
     min_mapq: u8,
@@ -980,139 +1028,165 @@ fn process_concat_shard_into(
     end_window: u64,
     decay_scale: f64,
 ) -> Result<()> {
-    let mmap = open_parquet_mmap(path)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    let mq_col = if schema.contains("mapping_quality") {
+    if table.sorted_cn1_names.is_empty() {
+        return Ok(());
+    }
+    let footer = ShardFooter::open(path)?;
+    let mq_col = if footer.schema.contains("mapping_quality") {
         Some("mapping_quality")
-    } else if schema.contains("mapq") {
+    } else if footer.schema.contains("mapq") {
         Some("mapq")
     } else {
         None
     };
-
-    let mut cols = vec![
-        "read_idx".to_string(),
-        "chrom".to_string(),
-        "start".to_string(),
-        "end".to_string(),
-    ];
-    if let Some(m) = mq_col {
-        cols.push(m.to_string());
-    }
-
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(());
-    }
-    let ridx_is_u64 = matches!(
-        df.column("read_idx")?.dtype(),
-        DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
-    );
-
-    let st_raw = df.column("start")?;
-    let st_cast = if !matches!(st_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(st_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let en_raw = df.column("end")?;
-    let en_cast = if !matches!(en_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(en_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let chrom = ChromNodeLut::from_column(df.column("chrom")?, table, true)?;
-    let start = PosSlice::from_column(st_cast.as_ref().unwrap_or(st_raw))?;
-    let end = PosSlice::from_column(en_cast.as_ref().unwrap_or(en_raw))?;
-
-    let mq_cast = if let Some(m) = mq_col {
-        let mc = df.column(m)?;
-        if !matches!(mc.dtype(), DataType::UInt8) {
-            Some(mc.cast(&DataType::UInt8)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mq = if let Some(m) = mq_col {
-        Some(U8Slice::from_column(mq_cast.as_ref().unwrap_or_else(|| df.column(m).unwrap()))?)
+    let ridx_is_u64 = footer
+        .schema
+        .get("read_idx")
+        .is_some_and(|f| is_numeric_ridx_arrow_dtype(&f.dtype));
+    let chrom_col_idx = footer.find_rg_col_idx("chrom");
+    let rg_bounds = if ridx_is_u64 {
+        footer
+            .find_rg_col_idx("read_idx")
+            .and_then(|ci| footer.rgs_non_decreasing_u64(ci))
     } else {
         None
     };
 
     let mut uniq_buf: Vec<u32> = Vec::with_capacity(32);
+    u64_grouper.reset(rg_bounds);
+    let mut str_read_hits: HashMap<String, Vec<(u32, u64)>> = HashMap::new();
 
-    if ridx_is_u64 {
-        let r_raw = df.column("read_idx")?;
-        let r_cast = if !matches!(r_raw.dtype(), DataType::UInt64) {
-            Some(r_raw.cast(&DataType::UInt64)?)
-        } else {
-            None
-        };
-        let ridx = r_cast.as_ref().unwrap_or(r_raw).u64()?;
-        let ridx_sl = if ridx.null_count() == 0 {
-            ridx.cont_slice().ok()
-        } else {
-            None
-        };
+    let mut stage2_cols = vec![
+        "read_idx".to_string(),
+        "start".to_string(),
+        "end".to_string(),
+    ];
+    if let Some(m) = mq_col {
+        stage2_cols.push(m.to_string());
+    }
 
-        let is_grouped = if let Some(sl) = ridx_sl {
-            is_ridx_slice_grouped(sl)
-        } else {
-            // Check monotonic fallback
-            let mut mono = true;
-            let mut prev_r = 0u64;
-            for i in 0..nrows {
-                if let Some(rv) = ridx.get(i) {
-                    if i > 0 && rv < prev_r {
-                        mono = false;
-                        break;
-                    }
-                    prev_r = rv;
-                }
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
+            continue;
+        }
+        if let Some((lo, hi)) = chrom_col_idx.and_then(|c| footer.rg_str_bounds(rg_idx, c)) {
+            if !range_has_any(&table.sorted_cn1_names, lo, hi) {
+                continue;
             }
-            mono
+        }
+
+        // Stage 1: read only `chrom` for this single row group (zero rechunking)
+        let df_c = footer.read_single_rg(path, rg_idx, vec!["chrom".to_string()])?;
+        let nrows = df_c.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (chrom, any_c) = ChromNodeLut::from_column(df_c.column("chrom")?, table, true)?;
+        if !any_c {
+            continue;
+        }
+
+        // Stage 2: decompress read_idx, start, end, and optional mapq only for surviving RGs
+        let df = footer.read_single_rg(path, rg_idx, stage2_cols.clone())?;
+        if df.height() != nrows {
+            continue;
+        }
+
+        let st_raw = df.column("start")?;
+        let st_cast = if !matches!(st_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(st_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let en_raw = df.column("end")?;
+        let en_cast = if !matches!(en_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(en_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let start = PosSlice::from_column(st_cast.as_ref().unwrap_or(st_raw))?;
+        let end = PosSlice::from_column(en_cast.as_ref().unwrap_or(en_raw))?;
+
+        let mq_cast = if let Some(m) = mq_col {
+            let mc = df.column(m)?;
+            if !matches!(mc.dtype(), DataType::UInt8) {
+                Some(mc.cast(&DataType::UInt8)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mq = if let Some(m) = mq_col {
+            Some(U8Slice::from_column(
+                mq_cast.as_ref().unwrap_or_else(|| df.column(m).unwrap()),
+            )?)
+        } else {
+            None
         };
 
-        if is_grouped {
-            let mut cur_rid = u64::MAX;
-            let mut cur_hits: Vec<(u32, u64)> = Vec::with_capacity(32);
-            for i in 0..nrows {
-                if let Some(ref m) = mq {
-                    if m.get(i) < min_mapq {
+        if ridx_is_u64 {
+            let r_raw = df.column("read_idx")?;
+            let r_cast = if !matches!(r_raw.dtype(), DataType::UInt64) {
+                Some(r_raw.cast(&DataType::UInt64)?)
+            } else {
+                None
+            };
+            let ridx = r_cast.as_ref().unwrap_or(r_raw).u64()?;
+            let ridx_sl = if ridx.null_count() == 0 {
+                ridx.cont_slice().ok()
+            } else {
+                None
+            };
+            let rg_mono = is_u64_col_non_decreasing(ridx, ridx_sl);
+            if u64_grouper.can_stream_rg(rg_mono) {
+                for i in 0..nrows {
+                    if let Some(ref m) = mq {
+                        if m.get(i) < min_mapq {
+                            continue;
+                        }
+                    }
+                    let u = chrom.get_node(i);
+                    if u == u32::MAX {
                         continue;
                     }
+                    let (Some(rid), Some(s), Some(e)) = (
+                        ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
+                        start.get(i),
+                        end.get(i),
+                    ) else {
+                        continue;
+                    };
+                    let node = &table.nodes[u as usize];
+                    let mid = s.min(e) + s.abs_diff(e) / 2;
+                    if !in_unique_core(node, mid) {
+                        continue;
+                    }
+                    u64_grouper.push_stream(rid, (u, mid), |crid, hits| {
+                        if hits.len() >= 2 {
+                            flush_concat_read_with_pos(
+                                acc,
+                                table,
+                                hash_is_held_u64(crid),
+                                hits,
+                                &mut uniq_buf,
+                                max_order,
+                                keep_hyperedges,
+                                emit_pairs,
+                                end_window,
+                                decay_scale,
+                            );
+                        }
+                    });
                 }
-                let u = chrom.get_node(i);
-                if u == u32::MAX {
-                    continue;
-                }
-                let (Some(rid), Some(s), Some(e)) = (
-                    ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
-                    start.get(i),
-                    end.get(i),
-                ) else {
-                    continue;
-                };
-                let node = &table.nodes[u as usize];
-                let mid = s.min(e) + s.abs_diff(e) / 2;
-                if !in_unique_core(node, mid) {
-                    continue;
-                }
-                if rid != cur_rid {
-                    if cur_hits.len() >= 2 {
+            } else {
+                u64_grouper.prepare_non_streaming_rg(rg_idx, |crid, hits| {
+                    if hits.len() >= 2 {
                         flush_concat_read_with_pos(
                             acc,
                             table,
-                            hash_is_held_u64(cur_rid),
-                            &mut cur_hits,
+                            hash_is_held_u64(crid),
+                            hits,
                             &mut uniq_buf,
                             max_order,
                             keep_hyperedges,
@@ -1120,29 +1194,57 @@ fn process_concat_shard_into(
                             end_window,
                             decay_scale,
                         );
-                    } else {
-                        cur_hits.clear();
                     }
-                    cur_rid = rid;
+                });
+                for i in 0..nrows {
+                    if let Some(ref m) = mq {
+                        if m.get(i) < min_mapq {
+                            continue;
+                        }
+                    }
+                    let u = chrom.get_node(i);
+                    if u == u32::MAX {
+                        continue;
+                    }
+                    let (Some(rid), Some(s), Some(e)) = (
+                        ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
+                        start.get(i),
+                        end.get(i),
+                    ) else {
+                        continue;
+                    };
+                    let node = &table.nodes[u as usize];
+                    let mid = s.min(e) + s.abs_diff(e) / 2;
+                    if !in_unique_core(node, mid) {
+                        continue;
+                    }
+                    u64_grouper.push_non_streaming(rid, (u, mid));
                 }
-                cur_hits.push((u, mid));
-            }
-            if cur_hits.len() >= 2 {
-                flush_concat_read_with_pos(
-                    acc,
-                    table,
-                    hash_is_held_u64(cur_rid),
-                    &mut cur_hits,
-                    &mut uniq_buf,
-                    max_order,
-                    keep_hyperedges,
-                    emit_pairs,
-                    end_window,
-                    decay_scale,
-                );
+                u64_grouper.finish_non_streaming_rg(rg_idx, |crid, hits| {
+                    if hits.len() >= 2 {
+                        flush_concat_read_with_pos(
+                            acc,
+                            table,
+                            hash_is_held_u64(crid),
+                            hits,
+                            &mut uniq_buf,
+                            max_order,
+                            keep_hyperedges,
+                            emit_pairs,
+                            end_window,
+                            decay_scale,
+                        );
+                    }
+                });
             }
         } else {
-            let mut read_hits: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
+            let r_raw = df.column("read_idx")?;
+            let r_cast = if !matches!(r_raw.dtype(), DataType::String) {
+                Some(r_raw.cast(&DataType::String)?)
+            } else {
+                None
+            };
+            let ridx = r_cast.as_ref().unwrap_or(r_raw).str()?;
             for i in 0..nrows {
                 if let Some(ref m) = mq {
                     if m.get(i) < min_mapq {
@@ -1161,53 +1263,31 @@ fn process_concat_shard_into(
                 if !in_unique_core(node, mid) {
                     continue;
                 }
-                read_hits.entry(rid).or_default().push((u, mid));
-            }
-            for (rid, mut hits) in read_hits {
-                flush_concat_read_with_pos(
-                    acc,
-                    table,
-                    hash_is_held_u64(rid),
-                    &mut hits,
-                    &mut uniq_buf,
-                    max_order,
-                    keep_hyperedges,
-                    emit_pairs,
-                    end_window,
-                    decay_scale,
-                );
+                str_read_hits
+                    .entry(rid.to_string())
+                    .or_default()
+                    .push((u, mid));
             }
         }
+    }
+
+    if ridx_is_u64 {
+        u64_grouper.finish_reuse_min(2, |crid, hits| {
+            flush_concat_read_with_pos(
+                acc,
+                table,
+                hash_is_held_u64(crid),
+                hits,
+                &mut uniq_buf,
+                max_order,
+                keep_hyperedges,
+                emit_pairs,
+                end_window,
+                decay_scale,
+            );
+        });
     } else {
-        let r_raw = df.column("read_idx")?;
-        let r_cast = if !matches!(r_raw.dtype(), DataType::String) {
-            Some(r_raw.cast(&DataType::String)?)
-        } else {
-            None
-        };
-        let ridx = r_cast.as_ref().unwrap_or(r_raw).str()?;
-        let mut read_hits: HashMap<String, Vec<(u32, u64)>> = HashMap::new();
-        for i in 0..nrows {
-            if let Some(ref m) = mq {
-                if m.get(i) < min_mapq {
-                    continue;
-                }
-            }
-            let u = chrom.get_node(i);
-            if u == u32::MAX {
-                continue;
-            }
-            let (Some(rid), Some(s), Some(e)) = (ridx.get(i), start.get(i), end.get(i)) else {
-                continue;
-            };
-            let node = &table.nodes[u as usize];
-            let mid = s.min(e) + s.abs_diff(e) / 2;
-            if !in_unique_core(node, mid) {
-                continue;
-            }
-            read_hits.entry(rid.to_string()).or_default().push((u, mid));
-        }
-        for (rid, mut hits) in read_hits {
+        for (rid, mut hits) in str_read_hits {
             flush_concat_read_with_pos(
                 acc,
                 table,
@@ -1412,13 +1492,19 @@ pub fn run(cfg: EvidenceConfig) -> Result<()> {
     let emit_pairs_from_concat = cfg.pairs_pqs.is_none() && cfg.pairs_file.is_none();
     if let Some(ref concat_pqs) = cfg.concat_pqs {
         let shards = collect_pqs_shards(concat_pqs, cfg.min_mapq)?;
-        let merged = run_shards_scoped_fold(
+        let (merged, _) = run_shards_scoped_fold(
             &shards,
             cfg.threads,
-            || ShardAcc::new(table.nodes.len()),
-            |acc, p| {
+            || {
+                (
+                    ShardAcc::new(table.nodes.len()),
+                    ConcatU64Grouper::<(u32, u64)>::new(None),
+                )
+            },
+            |(acc, grouper), p| {
                 process_concat_shard_into(
                     acc,
+                    grouper,
                     p,
                     &table,
                     cfg.min_mapq,
@@ -1429,7 +1515,7 @@ pub fn run(cfg: EvidenceConfig) -> Result<()> {
                     cfg.decay_scale,
                 )
             },
-            |a, b| a.merge(b),
+            |(a, g), (b, _)| (a.merge(b), g),
         )?;
         total = total.merge(merged);
     }

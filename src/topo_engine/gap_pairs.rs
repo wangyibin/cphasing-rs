@@ -1,22 +1,18 @@
-use anyhow::{Context, Result};
+use super::pqs_fast::{
+    ConcatU64Grouper, ShardFooter, is_numeric_ridx_arrow_dtype, is_u64_col_non_decreasing,
+    range_has_any,
+};
+use anyhow::Result;
 use hashbrown::{HashMap, HashSet};
 use polars::prelude::*;
 use std::fs::File;
 use std::hash::Hasher;
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use twox_hash::XxHash64;
 use walkdir::WalkDir;
-
-fn open_parquet_mmap(path: &Path) -> Result<memmap2::Mmap> {
-    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mmap = unsafe { memmap2::Mmap::map(&f) }
-        .with_context(|| format!("cannot mmap {}", path.display()))?;
-    drop(f);
-    Ok(mmap)
-}
 
 #[inline]
 fn hash_is_held(read_id: &str) -> bool {
@@ -77,6 +73,7 @@ struct GapQuery {
     seg_lens: Vec<u64>,
     name_to_id: HashMap<String, u32>,
     needed_pairs: HashSet<u64>,
+    sorted_seg_names: Vec<String>,
 }
 
 fn load_gap_query(pairs_path: &Path, segs_path: &Path) -> Result<GapQuery> {
@@ -113,11 +110,15 @@ fn load_gap_query(pairs_path: &Path, segs_path: &Path) -> Result<GapQuery> {
             }
         }
     }
+    let mut sorted_seg_names = seg_names.clone();
+    sorted_seg_names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sorted_seg_names.dedup();
     Ok(GapQuery {
         seg_names,
         seg_lens,
         name_to_id,
         needed_pairs,
+        sorted_seg_names,
     })
 }
 
@@ -271,174 +272,185 @@ fn scan_shard_into(
     inv_decay: f64,
     acc: &mut HashMap<u64, [f64; 12]>,
 ) -> Result<()> {
-    // Phase 1: read only compact dictionary-encoded chrom1 & chrom2 columns (plus mapq if present)
-    // to locate matching row indices. Avoids reading/decompressing variable-length `read_idx`
-    // and positions entirely on zero-hit shards.
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader1 = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader1.schema()?.clone();
-    if !schema.contains("chrom1")
-        || !schema.contains("pos1")
-        || !schema.contains("chrom2")
-        || !schema.contains("pos2")
+    if query.sorted_seg_names.is_empty() || query.needed_pairs.is_empty() {
+        return Ok(());
+    }
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("chrom1")
+        || !footer.schema.contains("pos1")
+        || !footer.schema.contains("chrom2")
+        || !footer.schema.contains("pos2")
     {
         return Ok(());
     }
-    let has_rid = schema.contains("read_idx");
-    let has_mq = schema.contains("mapq");
+    let has_rid = footer.schema.contains("read_idx");
+    let has_mq = footer.schema.contains("mapq");
+    let c1_col = footer.find_rg_col_idx("chrom1");
+    let c2_col = footer.find_rg_col_idx("chrom2");
 
-    let mut cols1 = vec!["chrom1".to_string(), "chrom2".to_string()];
-    if has_mq {
-        cols1.push("mapq".to_string());
-    }
-    let df1 = reader1
-        .with_columns(Some(cols1))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df1.height();
-    if nrows == 0 {
-        return Ok(());
-    }
-
-    let (c1, any1) = ChromLookup::from_column(df1.column("chrom1")?, &query.name_to_id)?;
-    if !any1 {
-        return Ok(());
-    }
-    let (c2, any2) = ChromLookup::from_column(df1.column("chrom2")?, &query.name_to_id)?;
-    if !any2 {
-        return Ok(());
-    }
-    let mq_cast = if has_mq && !matches!(df1.column("mapq")?.dtype(), DataType::UInt8) {
-        Some(df1.column("mapq")?.cast(&DataType::UInt8)?)
-    } else {
-        None
-    };
-    let mq = if has_mq {
-        Some(U8Slice::from_column(
-            mq_cast
-                .as_ref()
-                .unwrap_or_else(|| df1.column("mapq").unwrap()),
-        )?)
-    } else {
-        None
-    };
-
-    let mut hits: Vec<(usize, u32, u32, u64)> = Vec::new();
-    for i in 0..nrows {
-        if let Some(ref mcol) = mq {
-            if mcol.get(i) < 1 {
-                continue;
-            }
-        }
-        let id1 = c1.get_id(i);
-        if id1 == u32::MAX {
-            continue;
-        }
-        let id2 = c2.get_id(i);
-        if id2 == u32::MAX || id1 == id2 {
-            continue;
-        }
-        let key = pack_pair(id1, id2);
-        if query.needed_pairs.contains(&key) {
-            hits.push((i, id1, id2, key));
-        }
-    }
-    drop(mq);
-    drop(c1);
-    drop(c2);
-    drop(mq_cast);
-    drop(df1);
-
-    if hits.is_empty() {
-        return Ok(());
-    }
-
-    // Phase 2: read pos1, pos2, and read_idx only for shards with >=1 hit (reusing mmap)
     let mut cols2 = vec!["pos1".to_string(), "pos2".to_string()];
     if has_rid {
         cols2.push("read_idx".to_string());
     }
-    let df2 = ParquetReader::new(Cursor::new(&mmap[..]))
-        .with_columns(Some(cols2))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
+    if has_mq {
+        cols2.push("mapq".to_string());
+    }
 
-    let p1_raw = df2.column("pos1")?;
-    let p1_cast = if !matches!(p1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(p1_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let p2_raw = df2.column("pos2")?;
-    let p2_cast = if !matches!(p2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(p2_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let ridx_cast = if has_rid && !matches!(df2.column("read_idx")?.dtype(), DataType::String) {
-        Some(df2.column("read_idx")?.cast(&DataType::String)?)
-    } else {
-        None
-    };
-
-    let p1 = PosSlice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
-    let p2 = PosSlice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
-    let ridx = if has_rid {
-        Some(
-            ridx_cast
-                .as_ref()
-                .unwrap_or_else(|| df2.column("read_idx").unwrap())
-                .str()?,
-        )
-    } else {
-        None
-    };
-
-    for &(i, id1, id2, key) in &hits {
-        let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
-            continue;
-        };
-        let (u, pu, v, pv) = if id1 <= id2 {
-            (id1, pos1, id2, pos2)
-        } else {
-            (id2, pos2, id1, pos1)
-        };
-        let lu = query.seg_lens[u as usize];
-        let lv = query.seg_lens[v as usize];
-        if lu == 0 || lv == 0 {
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
             continue;
         }
-        let su = if pu <= lu / 2 { 0usize } else { 1usize };
-        let sv = if pv <= lv / 2 { 0usize } else { 1usize };
-        let du = if su == 0 { pu } else { lu.saturating_sub(pu) };
-        let dv = if sv == 0 { pv } else { lv.saturating_sub(pv) };
-        let flank = if du <= end_window && dv <= end_window {
-            1.5
+        if let Some((lo1, hi1)) = c1_col.and_then(|c| footer.rg_str_bounds(rg_idx, c)) {
+            if !range_has_any(&query.sorted_seg_names, lo1, hi1) {
+                continue;
+            }
+        }
+        if let Some((lo2, hi2)) = c2_col.and_then(|c| footer.rg_str_bounds(rg_idx, c)) {
+            if !range_has_any(&query.sorted_seg_names, lo2, hi2) {
+                continue;
+            }
+        }
+
+        // Phase 1: read only compact (chrom1, chrom2) for this single row group (zero rechunking)
+        let df1 = footer.read_single_rg(
+            shard,
+            rg_idx,
+            vec!["chrom1".to_string(), "chrom2".to_string()],
+        )?;
+        let nrows = df1.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (c1, any1) = ChromLookup::from_column(df1.column("chrom1")?, &query.name_to_id)?;
+        if !any1 {
+            continue;
+        }
+        let (c2, any2) = ChromLookup::from_column(df1.column("chrom2")?, &query.name_to_id)?;
+        if !any2 {
+            continue;
+        }
+
+        let mut hits: Vec<(usize, u32, u32, u64)> = Vec::new();
+        for i in 0..nrows {
+            let id1 = c1.get_id(i);
+            if id1 == u32::MAX {
+                continue;
+            }
+            let id2 = c2.get_id(i);
+            if id2 == u32::MAX || id1 == id2 {
+                continue;
+            }
+            let key = pack_pair(id1, id2);
+            if query.needed_pairs.contains(&key) {
+                hits.push((i, id1, id2, key));
+            }
+        }
+        drop(c1);
+        drop(c2);
+        drop(df1);
+
+        if hits.is_empty() {
+            continue;
+        }
+
+        // Phase 2: decompress pos1, pos2, optional read_idx, and optional mapq only for hitting RGs
+        let df2 = footer.read_single_rg(shard, rg_idx, cols2.clone())?;
+        if df2.height() != nrows {
+            continue;
+        }
+
+        let p1_raw = df2.column("pos1")?;
+        let p1_cast = if !matches!(p1_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(p1_raw.cast(&DataType::UInt64)?)
         } else {
-            1.0
+            None
         };
-        let gw = (1.0 / (1.0 + 0.25 * (du + dv) as f64 * inv_decay)) * flank;
-        let is_held = if let Some(rcol) = ridx {
-            if let Some(rs) = rcol.get(i) {
-                hash_is_held(rs)
+        let p2_raw = df2.column("pos2")?;
+        let p2_cast = if !matches!(p2_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(p2_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let ridx_cast = if has_rid && !matches!(df2.column("read_idx")?.dtype(), DataType::String) {
+            Some(df2.column("read_idx")?.cast(&DataType::String)?)
+        } else {
+            None
+        };
+        let mq_cast = if has_mq && !matches!(df2.column("mapq")?.dtype(), DataType::UInt8) {
+            Some(df2.column("mapq")?.cast(&DataType::UInt8)?)
+        } else {
+            None
+        };
+
+        let p1 = PosSlice::from_column(p1_cast.as_ref().unwrap_or(p1_raw))?;
+        let p2 = PosSlice::from_column(p2_cast.as_ref().unwrap_or(p2_raw))?;
+        let ridx = if has_rid {
+            Some(
+                ridx_cast
+                    .as_ref()
+                    .unwrap_or_else(|| df2.column("read_idx").unwrap())
+                    .str()?,
+            )
+        } else {
+            None
+        };
+        let mq = if has_mq {
+            Some(U8Slice::from_column(
+                mq_cast.as_ref().unwrap_or_else(|| df2.column("mapq").unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        for &(i, id1, id2, key) in &hits {
+            if let Some(ref mcol) = mq {
+                if mcol.get(i) < 1 {
+                    continue;
+                }
+            }
+            let (Some(pos1), Some(pos2)) = (p1.get(i), p2.get(i)) else {
+                continue;
+            };
+            let (u, pu, v, pv) = if id1 <= id2 {
+                (id1, pos1, id2, pos2)
+            } else {
+                (id2, pos2, id1, pos1)
+            };
+            let lu = query.seg_lens[u as usize];
+            let lv = query.seg_lens[v as usize];
+            if lu == 0 || lv == 0 {
+                continue;
+            }
+            let su = if pu <= lu / 2 { 0usize } else { 1usize };
+            let sv = if pv <= lv / 2 { 0usize } else { 1usize };
+            let du = if su == 0 { pu } else { lu.saturating_sub(pu) };
+            let dv = if sv == 0 { pv } else { lv.saturating_sub(pv) };
+            let flank = if du <= end_window && dv <= end_window {
+                1.5
+            } else {
+                1.0
+            };
+            let gw = (1.0 / (1.0 + 0.25 * (du + dv) as f64 * inv_decay)) * flank;
+            let is_held = if let Some(rcol) = ridx {
+                if let Some(rs) = rcol.get(i) {
+                    hash_is_held(rs)
+                } else {
+                    ((pu ^ (pv << 1)) & 1) == 1
+                }
             } else {
                 ((pu ^ (pv << 1)) & 1) == 1
+            };
+            let eidx = su * 2 + sv;
+            let slot = acc.entry(key).or_insert([0.0; 12]);
+            if is_held {
+                slot[1] += 1.0;
+                slot[3] += gw;
+                slot[8 + eidx] += gw;
+            } else {
+                slot[0] += 1.0;
+                slot[2] += gw;
+                slot[4 + eidx] += gw;
             }
-        } else {
-            ((pu ^ (pv << 1)) & 1) == 1
-        };
-        let eidx = su * 2 + sv;
-        let slot = acc.entry(key).or_insert([0.0; 12]);
-        if is_held {
-            slot[1] += 1.0;
-            slot[3] += gw;
-            slot[8 + eidx] += gw;
-        } else {
-            slot[0] += 1.0;
-            slot[2] += gw;
-            slot[4 + eidx] += gw;
         }
     }
     Ok(())
@@ -512,165 +524,204 @@ fn scan_concat_shard_into(
     inv_decay: f64,
     acc: &mut HashMap<u64, [f64; 12]>,
 ) -> Result<()> {
-    let mmap = open_parquet_mmap(shard)?;
-    let mut reader = ParquetReader::new(Cursor::new(&mmap[..]));
-    let schema = reader.schema()?.clone();
-    if !schema.contains("read_idx")
-        || !schema.contains("chrom")
-        || !schema.contains("start")
-        || !schema.contains("end")
+    if query.sorted_seg_names.is_empty() || query.needed_pairs.is_empty() {
+        return Ok(());
+    }
+    let footer = ShardFooter::open(shard)?;
+    if !footer.schema.contains("read_idx")
+        || !footer.schema.contains("chrom")
+        || !footer.schema.contains("start")
+        || !footer.schema.contains("end")
     {
         return Ok(());
     }
-    let mq_col = if schema.contains("mapping_quality") {
+    let mq_col = if footer.schema.contains("mapping_quality") {
         Some("mapping_quality")
-    } else if schema.contains("mapq") {
+    } else if footer.schema.contains("mapq") {
         Some("mapq")
     } else {
         None
     };
-    let mut cols = vec![
-        "read_idx".to_string(),
-        "chrom".to_string(),
-        "start".to_string(),
-        "end".to_string(),
-    ];
-    if let Some(m) = mq_col {
-        cols.push(m.to_string());
-    }
-    let df = reader
-        .with_columns(Some(cols))
-        .read_parallel(ParallelStrategy::None)
-        .set_rechunk(true)
-        .finish()?;
-    let nrows = df.height();
-    if nrows == 0 {
-        return Ok(());
-    }
-    let (chrom, any_c) = ChromLookup::from_column(df.column("chrom")?, &query.name_to_id)?;
-    if !any_c {
-        return Ok(());
-    }
-    let st_raw = df.column("start")?;
-    let st_cast = if !matches!(st_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(st_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let en_raw = df.column("end")?;
-    let en_cast = if !matches!(en_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
-        Some(en_raw.cast(&DataType::UInt64)?)
-    } else {
-        None
-    };
-    let st = PosSlice::from_column(st_cast.as_ref().unwrap_or(st_raw))?;
-    let en = PosSlice::from_column(en_cast.as_ref().unwrap_or(en_raw))?;
-    let mq_cast = if let Some(m) = mq_col {
-        let mc = df.column(m)?;
-        if !matches!(mc.dtype(), DataType::UInt8) {
-            Some(mc.cast(&DataType::UInt8)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mq = if let Some(m) = mq_col {
-        Some(U8Slice::from_column(
-            mq_cast.as_ref().unwrap_or_else(|| df.column(m).unwrap()),
-        )?)
+    let ridx_is_u64 = footer
+        .schema
+        .get("read_idx")
+        .is_some_and(|f| is_numeric_ridx_arrow_dtype(&f.dtype));
+    let chrom_col_idx = footer.find_rg_col_idx("chrom");
+    let rg_bounds = if ridx_is_u64 {
+        footer
+            .find_rg_col_idx("read_idx")
+            .and_then(|ci| footer.rgs_non_decreasing_u64(ci))
     } else {
         None
     };
 
-    let ridx_is_u64 = matches!(
-        df.column("read_idx")?.dtype(),
-        DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
-    );
-    if ridx_is_u64 {
-        let r_raw = df.column("read_idx")?;
-        let r_cast = if !matches!(r_raw.dtype(), DataType::UInt64) {
-            Some(r_raw.cast(&DataType::UInt64)?)
-        } else {
-            None
-        };
-        let ridx = r_cast.as_ref().unwrap_or(r_raw).u64()?;
-        let ridx_sl = if ridx.null_count() == 0 {
-            ridx.cont_slice().ok()
-        } else {
-            None
-        };
-        let mut mono = true;
-        let mut prev = 0u64;
-        if let Some(sl) = ridx_sl {
-            for (i, &rv) in sl.iter().enumerate() {
-                if i > 0 && rv < prev {
-                    mono = false;
-                    break;
-                }
-                prev = rv;
-            }
-        } else {
-            for i in 0..nrows {
-                if let Some(rv) = ridx.get(i) {
-                    if i > 0 && rv < prev {
-                        mono = false;
-                        break;
-                    }
-                    prev = rv;
-                }
+    let mut stage2_cols = vec![
+        "read_idx".to_string(),
+        "start".to_string(),
+        "end".to_string(),
+    ];
+    if let Some(m) = mq_col {
+        stage2_cols.push(m.to_string());
+    }
+
+    let mut u64_grouper = ConcatU64Grouper::<(u32, u64)>::new(rg_bounds);
+    let mut str_by_read: HashMap<String, Vec<(u32, u64)>> = HashMap::new();
+
+    for rg_idx in 0..footer.num_row_groups() {
+        if footer.rg_num_rows(rg_idx) == 0 {
+            continue;
+        }
+        if let Some((lo, hi)) = chrom_col_idx.and_then(|c| footer.rg_str_bounds(rg_idx, c)) {
+            if !range_has_any(&query.sorted_seg_names, lo, hi) {
+                continue;
             }
         }
-        if mono {
-            let mut cur_rid = u64::MAX;
-            let mut hits: Vec<(u32, u64)> = Vec::with_capacity(16);
-            for i in 0..nrows {
-                if let Some(ref m) = mq {
-                    if m.get(i) < 1 {
+
+        let df_c = footer.read_single_rg(shard, rg_idx, vec!["chrom".to_string()])?;
+        let nrows = df_c.height();
+        if nrows == 0 {
+            continue;
+        }
+        let (chrom, any_c) = ChromLookup::from_column(df_c.column("chrom")?, &query.name_to_id)?;
+        if !any_c {
+            continue;
+        }
+
+        let df = footer.read_single_rg(shard, rg_idx, stage2_cols.clone())?;
+        if df.height() != nrows {
+            continue;
+        }
+        let st_raw = df.column("start")?;
+        let st_cast = if !matches!(st_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(st_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let en_raw = df.column("end")?;
+        let en_cast = if !matches!(en_raw.dtype(), DataType::UInt32 | DataType::UInt64) {
+            Some(en_raw.cast(&DataType::UInt64)?)
+        } else {
+            None
+        };
+        let st = PosSlice::from_column(st_cast.as_ref().unwrap_or(st_raw))?;
+        let en = PosSlice::from_column(en_cast.as_ref().unwrap_or(en_raw))?;
+        let mq_cast = if let Some(m) = mq_col {
+            let mc = df.column(m)?;
+            if !matches!(mc.dtype(), DataType::UInt8) {
+                Some(mc.cast(&DataType::UInt8)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mq = if let Some(m) = mq_col {
+            Some(U8Slice::from_column(
+                mq_cast.as_ref().unwrap_or_else(|| df.column(m).unwrap()),
+            )?)
+        } else {
+            None
+        };
+
+        if ridx_is_u64 {
+            let r_raw = df.column("read_idx")?;
+            let r_cast = if !matches!(r_raw.dtype(), DataType::UInt64) {
+                Some(r_raw.cast(&DataType::UInt64)?)
+            } else {
+                None
+            };
+            let ridx = r_cast.as_ref().unwrap_or(r_raw).u64()?;
+            let ridx_sl = if ridx.null_count() == 0 {
+                ridx.cont_slice().ok()
+            } else {
+                None
+            };
+            let rg_mono = is_u64_col_non_decreasing(ridx, ridx_sl);
+            if u64_grouper.can_stream_rg(rg_mono) {
+                for i in 0..nrows {
+                    if let Some(ref m) = mq {
+                        if m.get(i) < 1 {
+                            continue;
+                        }
+                    }
+                    let u = chrom.get_id(i);
+                    if u == u32::MAX {
                         continue;
                     }
+                    let (Some(rv), Some(s), Some(e)) = (
+                        ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
+                        st.get(i),
+                        en.get(i),
+                    ) else {
+                        continue;
+                    };
+                    let mid = s + (e.saturating_sub(s)) / 2;
+                    u64_grouper.push_stream(rv, (u, mid), |crid, hits| {
+                        if hits.len() >= 2 {
+                            flush_gap_concat_hits(
+                                query,
+                                hash_is_held_u64(crid),
+                                hits,
+                                end_window,
+                                inv_decay,
+                                acc,
+                            );
+                        }
+                    });
                 }
-                let u = chrom.get_id(i);
-                if u == u32::MAX {
-                    continue;
-                }
-                let (Some(rv), Some(s), Some(e)) = (
-                    ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
-                    st.get(i),
-                    en.get(i),
-                ) else {
-                    continue;
-                };
-                let mid = s + (e.saturating_sub(s)) / 2;
-                if rv != cur_rid {
+            } else {
+                u64_grouper.prepare_non_streaming_rg(rg_idx, |crid, hits| {
                     if hits.len() >= 2 {
                         flush_gap_concat_hits(
                             query,
-                            hash_is_held_u64(cur_rid),
-                            &mut hits,
+                            hash_is_held_u64(crid),
+                            hits,
                             end_window,
                             inv_decay,
                             acc,
                         );
-                    } else {
-                        hits.clear();
                     }
-                    cur_rid = rv;
+                });
+                for i in 0..nrows {
+                    if let Some(ref m) = mq {
+                        if m.get(i) < 1 {
+                            continue;
+                        }
+                    }
+                    let u = chrom.get_id(i);
+                    if u == u32::MAX {
+                        continue;
+                    }
+                    let (Some(rv), Some(s), Some(e)) = (
+                        ridx_sl.map(|sl| sl[i]).or_else(|| ridx.get(i)),
+                        st.get(i),
+                        en.get(i),
+                    ) else {
+                        continue;
+                    };
+                    u64_grouper.push_non_streaming(rv, (u, s + (e.saturating_sub(s)) / 2));
                 }
-                hits.push((u, mid));
-            }
-            if hits.len() >= 2 {
-                flush_gap_concat_hits(
-                    query,
-                    hash_is_held_u64(cur_rid),
-                    &mut hits,
-                    end_window,
-                    inv_decay,
-                    acc,
-                );
+                u64_grouper.finish_non_streaming_rg(rg_idx, |crid, hits| {
+                    if hits.len() >= 2 {
+                        flush_gap_concat_hits(
+                            query,
+                            hash_is_held_u64(crid),
+                            hits,
+                            end_window,
+                            inv_decay,
+                            acc,
+                        );
+                    }
+                });
             }
         } else {
-            let mut by_read: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
+            let r_raw = df.column("read_idx")?;
+            let r_cast = if !matches!(r_raw.dtype(), DataType::String) {
+                Some(r_raw.cast(&DataType::String)?)
+            } else {
+                None
+            };
+            let ridx = r_cast.as_ref().unwrap_or(r_raw).str()?;
             for i in 0..nrows {
                 if let Some(ref m) = mq {
                     if m.get(i) < 1 {
@@ -681,61 +732,33 @@ fn scan_concat_shard_into(
                 if u == u32::MAX {
                     continue;
                 }
-                let (Some(rv), Some(s), Some(e)) = (ridx.get(i), st.get(i), en.get(i)) else {
+                let (Some(rs), Some(s), Some(e)) = (ridx.get(i), st.get(i), en.get(i)) else {
                     continue;
                 };
-                by_read
-                    .entry(rv)
+                str_by_read
+                    .entry(rs.to_string())
                     .or_default()
                     .push((u, s + (e.saturating_sub(s)) / 2));
             }
-            for (rv, mut hits) in by_read {
+        }
+    }
+
+    if ridx_is_u64 {
+        u64_grouper.finish(|crid, hits| {
+            if hits.len() >= 2 {
                 flush_gap_concat_hits(
                     query,
-                    hash_is_held_u64(rv),
-                    &mut hits,
+                    hash_is_held_u64(crid),
+                    hits,
                     end_window,
                     inv_decay,
                     acc,
                 );
             }
-        }
+        });
     } else {
-        let r_raw = df.column("read_idx")?;
-        let r_cast = if !matches!(r_raw.dtype(), DataType::String) {
-            Some(r_raw.cast(&DataType::String)?)
-        } else {
-            None
-        };
-        let ridx = r_cast.as_ref().unwrap_or(r_raw).str()?;
-        let mut by_read: HashMap<String, Vec<(u32, u64)>> = HashMap::new();
-        for i in 0..nrows {
-            if let Some(ref m) = mq {
-                if m.get(i) < 1 {
-                    continue;
-                }
-            }
-            let u = chrom.get_id(i);
-            if u == u32::MAX {
-                continue;
-            }
-            let (Some(rs), Some(s), Some(e)) = (ridx.get(i), st.get(i), en.get(i)) else {
-                continue;
-            };
-            by_read
-                .entry(rs.to_string())
-                .or_default()
-                .push((u, s + (e.saturating_sub(s)) / 2));
-        }
-        for (rs, mut hits) in by_read {
-            flush_gap_concat_hits(
-                query,
-                hash_is_held(&rs),
-                &mut hits,
-                end_window,
-                inv_decay,
-                acc,
-            );
+        for (rs, mut hits) in str_by_read {
+            flush_gap_concat_hits(query, hash_is_held(&rs), &mut hits, end_window, inv_decay, acc);
         }
     }
     Ok(())

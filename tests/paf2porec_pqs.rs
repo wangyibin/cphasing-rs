@@ -1248,3 +1248,331 @@ fn porec2pairs_pqs_compact_parser_keeps_complete_chunks_and_unique_pair_ids() {
     pair_ids.sort_unstable();
     assert_eq!(pair_ids, (1..=9).collect::<Vec<_>>());
 }
+
+#[test]
+fn porec2pairs_native_multi_shard_order2_unsorted_and_all_q1_link_parity() {
+    let directory = tempfile::Builder::new()
+        .prefix("porec2pairs-native-opt-")
+        .tempdir_in(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .unwrap();
+    let concat_pqs = directory.path().join("input.concat.pqs");
+    fs::create_dir_all(concat_pqs.join("q0")).unwrap();
+    fs::create_dir_all(concat_pqs.join("q1")).unwrap();
+    fs::write(
+        concat_pqs.join("_contigsizes"),
+        "A\t1000\nB\t1000\nC\t1000\nD\t1000\n",
+    )
+    .unwrap();
+    fs::write(
+        concat_pqs.join("_metadata"),
+        "{'format-version': '0.2.0', 'is_pqs': True, 'format': 'concat'}\n",
+    )
+    .unwrap();
+
+    // Shard 0: mixed q0/q1 with order==2 reversed read_start + order==3 unsorted read_start
+    let mut df0 = DataFrame::new(vec![
+        Series::new("read_idx".into(), &[1u64, 1, 2, 2, 2]).into(),
+        Series::new("read_start".into(), &[50u32, 10, 80, 20, 40]).into(),
+        Series::new("strand".into(), &["-", "+", "+", "-", "+"] as &[&str])
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+            .into(),
+        Series::new("chrom".into(), &["B", "A", "C", "A", "B"] as &[&str])
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+            .into(),
+        Series::new("start".into(), &[100u32, 200, 300, 400, 500]).into(),
+        Series::new("end".into(), &[120u32, 240, 320, 440, 520]).into(),
+        Series::new("mapping_quality".into(), &[60u8, 60, 0, 50, 40]).into(),
+    ])
+    .unwrap();
+    ParquetWriter::new(File::create(concat_pqs.join("q0/0.parquet")).unwrap())
+        .finish(&mut df0)
+        .unwrap();
+
+    // Shard 1: all mapq >= 1 (exercises hardlink fast path) with order==2 sorted + order==3 sorted
+    let mut df1 = DataFrame::new(vec![
+        Series::new("read_idx".into(), &[10u64, 10, 11, 11, 11]).into(),
+        Series::new("read_start".into(), &[10u32, 50, 5, 25, 65]).into(),
+        Series::new("strand".into(), &["+", "-", "+", "+", "-"] as &[&str])
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+            .into(),
+        Series::new("chrom".into(), &["A", "D", "B", "C", "D"] as &[&str])
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+            .into(),
+        Series::new("start".into(), &[10u32, 30, 50, 70, 90]).into(),
+        Series::new("end".into(), &[30u32, 50, 70, 90, 110]).into(),
+        Series::new("mapping_quality".into(), &[30u8, 40, 50, 60, 20]).into(),
+    ])
+    .unwrap();
+    ParquetWriter::new(File::create(concat_pqs.join("q0/1.parquet")).unwrap())
+        .finish(&mut df1)
+        .unwrap();
+
+    let out_pqs = directory.path().join("out.pairs.pqs");
+    let res = Command::new(env!("CARGO_BIN_EXE_cphasing-rs"))
+        .arg("porec2pairs")
+        .arg(&concat_pqs)
+        .arg(concat_pqs.join("_contigsizes"))
+        .arg("--output")
+        .arg(&out_pqs)
+        .arg("--threads")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "porec2pairs failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    // Shard 0: read 1 -> 1 pair (A:220 + -> B:110 -, mq=60); read 2 -> 3 pairs (A:420 -, B:510 +, C:310 + with mq 40,0,0) => q0=4, q1=2
+    // Shard 1: read 10 -> 1 pair (all mq>=1); read 11 -> 3 pairs (all mq>=1) => q0=4, q1=4
+    assert_eq!(
+        fs::read_to_string(out_pqs.join("_metadata_counts")).unwrap(),
+        "q0_records\t8\nq1_records\t6\n"
+    );
+    let summary =
+        fs::read_to_string(directory.path().join("out.pairs.concatemer.summary")).unwrap();
+    assert!(summary.lines().any(|l| l == "2\t2"));
+    assert!(summary.lines().any(|l| l == "3\t2"));
+
+    let s0 = ParquetReader::new(File::open(out_pqs.join("q0/0.parquet")).unwrap())
+        .finish()
+        .unwrap();
+    let s0_rids: Vec<&str> = s0
+        .column("read_idx")
+        .unwrap()
+        .str()
+        .unwrap()
+        .into_no_null_iter()
+        .collect();
+    assert_eq!(s0_rids, vec!["1", "2", "3", "4"]);
+    let s0_c1: Vec<String> = s0
+        .column("chrom1")
+        .unwrap()
+        .cast(&DataType::String)
+        .unwrap()
+        .str()
+        .unwrap()
+        .into_no_null_iter()
+        .map(str::to_string)
+        .collect();
+    let s0_c2: Vec<String> = s0
+        .column("chrom2")
+        .unwrap()
+        .cast(&DataType::String)
+        .unwrap()
+        .str()
+        .unwrap()
+        .into_no_null_iter()
+        .map(str::to_string)
+        .collect();
+    let s0_p1: Vec<u32> = s0
+        .column("pos1")
+        .unwrap()
+        .u32()
+        .unwrap()
+        .into_no_null_iter()
+        .collect();
+    let s0_p2: Vec<u32> = s0
+        .column("pos2")
+        .unwrap()
+        .u32()
+        .unwrap()
+        .into_no_null_iter()
+        .collect();
+    let s0_mq: Vec<u8> = s0
+        .column("mapq")
+        .unwrap()
+        .u8()
+        .unwrap()
+        .into_no_null_iter()
+        .collect();
+    assert_eq!(s0_c1, vec!["A", "A", "A", "B"]);
+    assert_eq!(s0_c2, vec!["B", "B", "C", "C"]);
+    assert_eq!(s0_p1, vec![220, 420, 420, 510]);
+    assert_eq!(s0_p2, vec![110, 510, 310, 310]);
+    assert_eq!(s0_mq, vec![60, 40, 0, 0]);
+
+    let s1_q0 = ParquetReader::new(File::open(out_pqs.join("q0/1.parquet")).unwrap())
+        .finish()
+        .unwrap();
+    let s1_q1 = ParquetReader::new(File::open(out_pqs.join("q1/1.parquet")).unwrap())
+        .finish()
+        .unwrap();
+    assert_eq!(s1_q0, s1_q1);
+    let expected_s1_rids: Vec<String> = (1..=4u64)
+        .map(|k| ((1u64 << 48) | k).to_string())
+        .collect();
+    let s1_rids: Vec<String> = s1_q0
+        .column("read_idx")
+        .unwrap()
+        .str()
+        .unwrap()
+        .into_no_null_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(s1_rids, expected_s1_rids);
+}
+
+#[test]
+fn native_concat_pqs_transforms_handle_multi_row_group_string_chrom_and_unchanged_shards() {
+    let directory = tempfile::Builder::new()
+        .prefix("porec-native-string-rg-")
+        .tempdir_in(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .unwrap();
+    let input = directory.path().join("input.concat.pqs");
+    fs::create_dir_all(input.join("q0")).unwrap();
+    fs::create_dir_all(input.join("q1")).unwrap();
+    fs::write(input.join("_contigsizes"), "A\t1000\nB\t1000\n").unwrap();
+    fs::write(
+        input.join("_metadata"),
+        "{'format-version': '0.2.0', 'is_pqs': True, 'format': 'concat'}\n",
+    )
+    .unwrap();
+    fs::write(
+        input.join("_metadata_counts"),
+        "q0_records\t6\nq1_records\t4\nq0_concats\t3\nq1_concats\t2\n",
+    )
+    .unwrap();
+
+    // Shard 0: multi-row-group with String-typed chrom (triggers align_frame_for_chrom)
+    let mut df0 = DataFrame::new(vec![
+        Series::new("read_idx".into(), &[1u64, 1, 2, 2]).into(),
+        Series::new("read_length".into(), &[500u32, 500, 500, 500]).into(),
+        Series::new("read_start".into(), &[10u32, 100, 20, 200]).into(),
+        Series::new("read_end".into(), &[90u32, 190, 110, 290]).into(),
+        Series::new("strand".into(), &["+", "-", "+", "+"] as &[&str])
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+            .into(),
+        Series::new("chrom".into(), &["A", "A", "A", "A"] as &[&str]).into(),
+        Series::new("start".into(), &[100u32, 600, 150, 700]).into(),
+        Series::new("end".into(), &[200u32, 700, 250, 800]).into(),
+        Series::new("mapping_quality".into(), &[60u8, 60, 0, 0]).into(),
+    ])
+    .unwrap();
+    ParquetWriter::new(File::create(input.join("q0/0.parquet")).unwrap())
+        .with_row_group_size(Some(2))
+        .finish(&mut df0)
+        .unwrap();
+    let mut df0_q1 = df0.head(Some(2));
+    ParquetWriter::new(File::create(input.join("q1/0.parquet")).unwrap())
+        .finish(&mut df0_q1)
+        .unwrap();
+
+    // Shard 1: only contig B (unchanged by A-only break/dup/invert-intersect)
+    let mut df1 = DataFrame::new(vec![
+        Series::new("read_idx".into(), &[3u64, 3]).into(),
+        Series::new("read_length".into(), &[500u32, 500]).into(),
+        Series::new("read_start".into(), &[10u32, 100]).into(),
+        Series::new("read_end".into(), &[90u32, 190]).into(),
+        Series::new("strand".into(), &["+", "-"] as &[&str])
+            .cast(&DataType::Categorical(None, CategoricalOrdering::Physical))
+            .unwrap()
+            .into(),
+        Series::new("chrom".into(), &["B", "B"] as &[&str]).into(),
+        Series::new("start".into(), &[100u32, 600]).into(),
+        Series::new("end".into(), &[200u32, 700]).into(),
+        Series::new("mapping_quality".into(), &[50u8, 50]).into(),
+    ])
+    .unwrap();
+    ParquetWriter::new(File::create(input.join("q0/1.parquet")).unwrap())
+        .finish(&mut df1)
+        .unwrap();
+    ParquetWriter::new(File::create(input.join("q1/1.parquet")).unwrap())
+        .finish(&mut df1)
+        .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cphasing-rs");
+
+    // 1. porec-intersect on multi-RG String chrom
+    let bed = directory.path().join("reg.bed");
+    fs::write(&bed, "A\t0\t300\n").unwrap();
+    let out_int = directory.path().join("int.concat.pqs");
+    let r = Command::new(bin)
+        .args(["porec-intersect"])
+        .arg(&input)
+        .arg(&bed)
+        .args(["-t", "2", "-o"])
+        .arg(&out_int)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        fs::read_to_string(out_int.join("_metadata_counts")).unwrap(),
+        "q0_records\t2\nq1_records\t1\nq0_concats\t2\nq1_concats\t1\n"
+    );
+
+    // 2. porec-chr2ctg on multi-RG String chrom
+    let map_bed = directory.path().join("map.bed");
+    fs::write(&map_bed, "A\t0\t500\tA1\nA\t500\t1000\tA2\nB\t0\t1000\tB1\n").unwrap();
+    let out_c2c = directory.path().join("c2c.concat.pqs");
+    let r = Command::new(bin)
+        .args(["porec-chr2ctg", "-i"])
+        .arg(&input)
+        .args(["-b"])
+        .arg(&map_bed)
+        .args(["-t", "2", "-o"])
+        .arg(&out_c2c)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        fs::read_to_string(out_c2c.join("_metadata_counts")).unwrap(),
+        "q0_records\t6\nq1_records\t4\nq0_concats\t3\nq1_concats\t2\n"
+    );
+
+    // 3. porec-dup on multi-RG String chrom + unchanged shard 1
+    let dup_tsv = directory.path().join("dup.tsv");
+    fs::write(&dup_tsv, "A\tA_d2\n").unwrap();
+    let out_dup = directory.path().join("dup.concat.pqs");
+    let r = Command::new(bin)
+        .args(["porec-dup"])
+        .arg(&input)
+        .arg(&dup_tsv)
+        .args(["-t", "2", "-o"])
+        .arg(&out_dup)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        fs::read_to_string(out_dup.join("_metadata_counts")).unwrap(),
+        "q0_records\t6\nq1_records\t4\nq0_concats\t3\nq1_concats\t2\n"
+    );
+
+    // 4. porec-break on multi-RG String chrom + unchanged shard 1
+    let brk_bed = directory.path().join("brk.bed");
+    fs::write(&brk_bed, "A\t0\t500\tA_L\nA\t500\t1000\tA_R\n").unwrap();
+    let out_brk = directory.path().join("brk.concat.pqs");
+    let r = Command::new(bin)
+        .args(["porec-break"])
+        .arg(&input)
+        .arg(&brk_bed)
+        .args(["-t", "2", "-o"])
+        .arg(&out_brk)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let s0 = ParquetReader::new(File::open(out_brk.join("q0/0.parquet")).unwrap())
+        .finish()
+        .unwrap();
+    let s0_chroms: Vec<String> = s0
+        .column("chrom")
+        .unwrap()
+        .cast(&DataType::String)
+        .unwrap()
+        .str()
+        .unwrap()
+        .into_no_null_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(s0_chroms, vec!["A_L", "A_R", "A_L", "A_R"]);
+    let s1 = ParquetReader::new(File::open(out_brk.join("q0/1.parquet")).unwrap())
+        .finish()
+        .unwrap();
+    assert_eq!(s1.height(), 2);
+}

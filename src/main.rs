@@ -2146,12 +2146,18 @@ fn main() {
             let output = sub_matches.get_one::<String>("OUTPUT").expect("error");
             let threads = sub_matches.get_one::<usize>("THREADS").expect("error");
 
+            let pqs_input = Path::new(&pairs).is_dir();
+            if pqs_input {
+                // Workers decode separate files; prevent Polars from spawning an auxiliary pool.
+                unsafe { std::env::set_var("POLARS_MAX_THREADS", "1") };
+            }
+
             ThreadPoolBuilder::new()
                 .num_threads(*threads)
                 .build_global()
                 .unwrap();
 
-            if Path::new(&pairs).is_dir() {
+            if pqs_input {
                 let p = PQS::new(&pairs);
                 match p.is_pqs() {
                     true => {
@@ -3059,6 +3065,33 @@ fn main() {
                     log::error!("{error}");
                     std::process::exit(1);
                 }
+            }
+        }
+
+        Some(("inversion-prepare", sub_matches)) => {
+            let pqs = sub_matches.get_one::<String>("PQS").expect("required");
+            let placements = sub_matches.get_one::<String>("PLACEMENTS").expect("required");
+            let sources = sub_matches.get_one::<String>("SOURCES").map(Path::new);
+            let num_groups = *sub_matches.get_one::<usize>("NUM_GROUPS").expect("required");
+            let output_dir = sub_matches.get_one::<String>("OUTPUT_DIR").expect("required");
+            let min_mapq = *sub_matches.get_one::<i64>("MIN_MAPQ").expect("error");
+            let seed = sub_matches.get_one::<String>("SEED").expect("error");
+            let threads = *sub_matches.get_one::<usize>("THREADS").expect("error");
+
+            unsafe { std::env::set_var("POLARS_MAX_THREADS", "1") };
+            if let Err(err) = cphasing::inversion_prepare::run_inversion_prepare(
+                Path::new(pqs),
+                Path::new(placements),
+                sources,
+                num_groups,
+                Path::new(output_dir),
+                min_mapq,
+                seed,
+                threads,
+            ) {
+                log::error!("inversion-prepare failed: {err:#}");
+                eprintln!("{err:#}");
+                std::process::exit(1);
             }
         }
 

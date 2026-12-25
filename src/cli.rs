@@ -3365,6 +3365,65 @@ pub fn cli() -> Command {
                         .default_value("10")
                         .help("number of threads"))
                 .arg_required_else_help(true),
+        )
+        .subcommand(
+            Command::new("inversion-prepare")
+                .hide(true)
+                .about("Prepare pairs PQS contacts for inversion refinement (internal)")
+                .arg(arg!(<PQS> "input pairs PQS directory"))
+                .arg(
+                    Arg::new("PLACEMENTS")
+                        .long("placements")
+                        .required(true)
+                        .value_parser(value_parser!(String))
+                        .help("placements TSV file")
+                )
+                .arg(
+                    Arg::new("NUM_GROUPS")
+                        .long("num-groups")
+                        .required(true)
+                        .value_parser(value_parser!(usize))
+                        .help("number of scaffold groups")
+                )
+                .arg(
+                    Arg::new("OUTPUT_DIR")
+                        .long("output-dir")
+                        .short('o')
+                        .required(true)
+                        .value_parser(value_parser!(String))
+                        .help("output temporary directory")
+                )
+                .arg(
+                    Arg::new("SOURCES")
+                        .long("sources")
+                        .value_parser(value_parser!(String))
+                        .help("optional pre-resolved sources TSV (scope<TAB>path)")
+                )
+                .arg(
+                    Arg::new("MIN_MAPQ")
+                        .long("min-mapq")
+                        .allow_hyphen_values(true)
+                        .value_parser(value_parser!(i64))
+                        .default_value("1")
+                        .help("minimum mapping quality")
+                )
+                .arg(
+                    Arg::new("SEED")
+                        .long("seed")
+                        .allow_hyphen_values(true)
+                        .value_parser(value_parser!(String))
+                        .default_value("42")
+                        .help("molecule hashing seed")
+                )
+                .arg(
+                    Arg::new("THREADS")
+                        .long("threads")
+                        .short('t')
+                        .value_parser(value_parser!(usize))
+                        .default_value("1")
+                        .help("number of worker threads")
+                )
+                .arg_required_else_help(true),
         );
 
     let grouped_help = grouped_subcommands_help(&command);
